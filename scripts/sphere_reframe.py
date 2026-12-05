@@ -36,6 +36,18 @@ def _with_angles(view: _View, values: dict[str, object]) -> _View:
     })
 
 
+def field_of_view_shift_range(views):
+    """Bounds for one lens adjustment shared by every view and keyframe in a shot."""
+    minimum, maximum = _ANGLE_BOUNDS["hfov"]
+    angles = []
+    for view in views:
+        angles.append(view.get("hfov", _View().hfov))
+        angles.extend(frame["hfov"] for frame in view.get("keyframes", []) if "hfov" in frame)
+    if not angles:
+        raise ValueError("A camera shot must have at least one view.")
+    return [minimum - min(angles), maximum - max(angles)]
+
+
 def shift_field_of_view(view, delta):
     """Shift the opening lens and any explicit lens keyframes, preserving inherited values."""
     minimum, maximum = _ANGLE_BOUNDS["hfov"]
@@ -175,6 +187,10 @@ def compile_layout(layout, *, width, height, fps, duration, normalized=False):
         left = width // 4 * 2
         dimensions = ((left, height), (width - left, height))
         combine = "hstack=inputs=2"
+    elif kind == "stacked":
+        top = height // 4 * 2
+        dimensions = ((width, top), (width, height - top))
+        combine = "vstack=inputs=2"
     elif kind == "inset":
         dimensions = ((width, height), (width // 6 * 2, height // 6 * 2))
         corner = layout["corner"]

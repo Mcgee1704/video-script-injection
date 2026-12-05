@@ -22,6 +22,7 @@ import wave
 from mcp.types import AudioContent, ImageContent, TextContent
 from mcp.server.fastmcp import FastMCP
 from audio_comparison import compare_audio_protection as compare_protection
+from audio_finish import source_clock_filter
 from auto_reframe import TILE_FOV, TILE_YAWS, tile_sheet_filters
 from dialogue_edges import locate_dialogue, review_dialogue_edges, word_timing_metadata
 from direction_audio_review import validate_direction_audio_review
@@ -30,7 +31,7 @@ from first_cut import framing_check_flags, merge_ranges, withheld_in_segments
 from folder_draft import check_source, load_json
 from review_context import local_ai_disabled
 from revise_cut import rebase_sources, revision_context
-from source_evidence import NATIVE_360_EXTENSIONS, probe_media, read_source_transcript, sample_jpeg
+from source_evidence import NATIVE_360_EXTENSIONS, file_sha256, probe_media, read_source_transcript, sample_jpeg
 from video_script_injection import timed_words, tokens, word_entries
 from sphere_reframe import compile_reframe
 
@@ -70,6 +71,13 @@ def direction_editor() -> str:
 def inspect_footage(source: str, output: str) -> str:
     """Inventory a footage folder and sample frames. Return the inventory path in a fresh directory."""
     return run_edit("inspect", source, "--output", output, "--hash")
+
+
+@server.tool()
+def restore_sources(inventory: str, candidates: str, output: str) -> str:
+    """Copy SHA-256 matched originals from an approved search directory into a fresh media folder.
+    Place output at the original relative location expected by the transferred edit workspace."""
+    return run_edit("restore-sources", inventory, candidates, "--output", output)
 
 
 def inventory_sources(inventory):
@@ -162,17 +170,28 @@ def get_source_audio(source: str, inventory: str, clip: str, start_seconds: floa
     seek = max(0, first // rate - 1)
     # A video-keyframe seek can discard earlier microphone packets in Matroska.
     # Decode from the container origin while the preroll precedes the first picture.
-    if seek:
-        _, video, _ = probe_media(path, format_whitelist=SOURCE_FORMATS)
-        if seek < video.get("start_offset_seconds", 0):
-            seek = 0
+    _, video, audio = probe_media(path, format_whitelist=SOURCE_FORMATS)
+    if seek < video.get("start_offset_seconds", 0):
+        seek = 0
+    native_rate = int(audio[0]["sample_rate"])
+    filters = []
+    if native_rate != rate:
+        # Keep the original clock and silence unapproved neighbours before
+        # resampling. Trimming only the converted signal would mix them in.
+        begin = math.ceil((start - seek) * native_rate)
+        stop = math.floor((end - seek) * native_rate)
+        if begin >= stop:
+            raise ValueError("Select at least one complete source sample.")
+        filters.extend([source_clock_filter(native_rate), "aformat=channel_layouts=stereo",
+                        f"aeval=exprs='if(between(n,{begin},{stop - 1}),val(ch),0)':c=same"])
     seek_args = ["-ss", str(seek)] if seek else []
     offset = seek * rate
+    filters.extend([source_clock_filter(rate), f"atrim=start_sample={first-offset}:end_sample={last-offset}"])
     result = subprocess.run([
         "ffmpeg", "-nostdin", "-v", "error", "-xerror", *seek_args, "-protocol_whitelist", "file",
         "-format_whitelist", SOURCE_FORMATS, "-i", str(path),
         "-map", "0:a:0", "-vn", "-af",
-        f"aresample={rate}:async=1:first_pts=0,atrim=start_sample={first-offset}:end_sample={last-offset}",
+        ",".join(filters),
         "-ac", "2", "-f", "s16le", "pipe:1",
     ], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60)
     if result.returncode or len(result.stdout) != (last - first) * 4:
@@ -237,20 +256,35 @@ def get_panorama_sample(source: str, source_seconds: float, tile: int | None = N
 
 
 @server.tool()
+def track_interview_pair(source: str, seeds: list[dict], output: str) -> str:
+    """Track two people on a stitched panorama. On the first frame mark both on the same
+    110-degree tile with id, kind="person", tile and normalized bbox [left, top, right, bottom].
+    Return a new server-side observations file for first_cut. Requires NumPy and FFmpeg."""
+    from track_interview import write_observations
+    return write_observations(Path(source), seeds, Path(output))
+
+
+@server.tool()
 def first_cut(source: str, output: str, transcripts: str | dict[str, dict] | None = None,
               editorial_plan: str | dict | None = None, opening: str = "direction on",
               closing: str = "back to filming", expect_direction: list[str] | None = None,
               stitched: list[str] | None = None, observations: dict[str, str | dict] | None = None,
               vision_model: str | None = None, interview_pair: list[str] | None = None,
               eye_distance: float = 1, expect_direction_count: dict[str, int] | None = None,
-              framing_plans: dict[str, str] | None = None) -> str:
+              framing_plans: dict[str, str] | None = None, size: str | None = None,
+              fps: int | None = None) -> str:
     """Render a verified preview. Pass transcripts as a server directory or timed-word objects keyed by catalog clip ID.
     Pass editorial decisions and per-clip observations as JSON objects or server file paths.
     framing_plans maps source-relative names to existing auto-reframe plan paths on the server.
+    size (e.g. 360x640) and fps select delivery dimensions and frame rate.
     eye_distance is the assumed camera-to-eyes distance in metres for panorama framing.
     """
     args = ["first-cut", source, "--output", output, "--hash", "--opening", opening, "--closing", closing]
     args.extend(["--eye-distance", str(eye_distance)])
+    if size is not None:
+        args.extend(["--size", size])
+    if fps is not None:
+        args.extend(["--fps", str(fps)])
     for filename, path in (framing_plans or {}).items():
         args.extend(["--framing-plan", filename, path])
     inline = isinstance(editorial_plan, dict)
@@ -292,10 +326,10 @@ def first_cut(source: str, output: str, transcripts: str | dict[str, dict] | Non
 def get_revision_context(base: str, include_camera: bool = False, include_sound: bool = False,
                          include_sync: bool = False, include_joins: bool = False, include_parent: bool = False,
                          include_film_hash: bool = False, include_request: bool = False,
-                         include_effects: bool = False) -> dict:
-    """Return source and film times. Optionally include camera geometry, ordered picture effects, sound levels, matched camera times, available roll frames, transitions with film frame ranges, the rendered movie checksum, approved previous request text and interpretation, or the preceding workspace with retained and omitted shot indices."""
+                         include_effects: bool = False, include_parent_shots: bool = False) -> dict:
+    """Return source and film times. Optionally include camera geometry, ordered picture effects, sound levels, matched camera times, available roll frames, transitions with film frame ranges, the rendered movie checksum, approved previous request text and interpretation, or the preceding workspace with retained and omitted shot indices. Use include_parent_shots for the mapping without the local path or inventory IDs."""
     return revision_context(Path(base), include_camera, include_sound, include_sync, include_joins, include_parent,
-                            include_film_hash, include_request, include_effects)
+                            include_film_hash, include_request, include_effects, include_parent_shots)
 
 
 @server.tool()
@@ -561,6 +595,21 @@ def wav_content(samples: bytes, rate: int, channels: int) -> AudioContent:
         recording.writeframes(samples)
     return AudioContent(type="audio", mimeType="audio/wav",
                         data=base64.b64encode(buffer.getvalue()).decode("ascii"))
+
+
+@server.tool()
+def get_revision_transcript(request_audio: str, transcript: str) -> dict:
+    """Read an approved saved transcript after matching its audio_sha256 to the original recording."""
+    recording = Path(request_audio)
+    if not recording.is_file():
+        raise ValueError("Choose the original feedback recording.")
+    document = load_json(Path(transcript))
+    if not isinstance(document, dict) or not isinstance(document.get("text"), str) or not document["text"].strip():
+        raise ValueError("Expected a revision transcript with nonempty text.")
+    digest = file_sha256(recording)
+    if document.get("audio_sha256") != digest:
+        raise ValueError("The saved transcript does not match the feedback recording.")
+    return {"text": document["text"], "audio_sha256": digest}
 
 
 @server.tool(structured_output=False)

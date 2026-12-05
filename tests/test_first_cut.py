@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from scripts.direction_audio_review import validate_direction_audio_review
 from scripts.first_cut import withheld_in_segments
-from scripts.revise_cut import apply_changes, protect_roll_audio, request_changes
+from scripts.revise_cut import apply_changes, protect_roll_audio, remaining_forward_overviews, request_changes
 
 
 CLI = Path(__file__).resolve().parents[1] / "scripts" / "video_script_injection.py"
@@ -141,6 +141,16 @@ class SoundRevisionTests(unittest.TestCase):
 
 
 class LensRevisionTests(unittest.TestCase):
+    def test_overview_report_follows_each_occurrence_of_a_panorama(self):
+        neutral = {"clip": "A", "start": 0, "end": 1, "reframe": {"yaw": 0},
+                   "framing_diagnostics": {"layout": "overview"}}
+        layout = {"kind": "stacked", "views": [{"yaw": 10}, {"yaw": -10}]}
+        changes = {"version": 1, "request": "Stack both views", "segments": [
+            {"from": 0, "spherical_layout": layout}, {"from": 0}]}
+        shots = apply_changes({"segments": [neutral]}, changes)["segments"]
+        self.assertEqual(remaining_forward_overviews(shots, ["A"]), ["A"])
+        self.assertEqual(remaining_forward_overviews(shots[:1], ["A"]), [])
+
     def test_trim_after_camera_move_preserves_inherited_final_pose(self):
         view = {"projection": "equirectangular", "yaw": 20, "hfov": 85,
                 "keyframes": [{"time": .2, "pitch": 8}, {"time": .51, "yaw": 24}]}
@@ -439,6 +449,7 @@ class FirstCutTests(unittest.TestCase):
             version = workspace / "revisions" / "02"
             result = run_cli("revise-cut", workspace, "--changes", change, "--output", version)
             self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+            self.assertEqual(json.loads((version / "review.json").read_text())["default_forward_overviews"], [])
             context = run_cli("revision-context", workspace)
             self.assertEqual(context.returncode, 0, context.stderr)
             handoff = json.loads(context.stdout)

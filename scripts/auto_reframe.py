@@ -25,6 +25,8 @@ else:
 TILE_YAWS = (0, 90, 180, -90)
 TILE_FOV = 110
 TILE_SIZE = (320, 320)
+SUPPORT_THRESHOLD = .38
+SMOOTHING_SECONDS = .65
 CORNERS = ("top-left", "top-right", "bottom-left", "bottom-right")
 SIGNALS = ("contact", "tool_motion", "speech", "visibility", "point",
            "present", "label", "sharp", "reaction", "mouth")
@@ -483,6 +485,125 @@ def view(target=None, *, wide=False, motion=0, aspect=1):
             "hfov": max(25, min(120, fov))}
 
 
+def shared_interview_view(one, two, aspect):
+    coverage = angle(one["ray"], two["ray"]) + max(one["span"], two["span"])
+    if coverage > 85:
+        return None
+    center = unit(tuple(a + b for a, b in zip(one["ray"], two["ray"])))
+    camera = view({"ray": center, "span": coverage}, wide=True)
+    yaw, pitch = camera["yaw"], camera["pitch"]
+    forward = direction(yaw, pitch)
+    right, up = direction(yaw + 90, 0), direction(yaw, pitch + 90)
+    required = camera["hfov"]
+    for person in (one, two):
+        ray = person["ray"]
+        depth = sum(a*b for a, b in zip(ray, forward))
+        radius_sine = math.sin(math.radians(person["span"] / 2))
+        for axis, scale in ((right, 1), (up, aspect)):
+            offset = abs(sum(a*b for a, b in zip(ray, axis)))
+            # Project the person's bounding cone onto the corresponding camera plane.
+            projected = math.hypot(depth, offset)
+            if projected <= radius_sine or depth <= 0:
+                return None
+            extent = math.atan2(offset, depth) + math.asin(radius_sine / projected)
+            if extent >= math.pi / 2:
+                return None
+            required = max(required, math.degrees(2 * math.atan(scale * math.tan(extent))))
+    return {**camera, "hfov": required} if required <= 120 else None
+
+
+def sampled_border(source, stream, at, camera, aspect):
+    # Explicit fields of view keep this small probe on the delivery camera's rays.
+    projection = (f"v360=input=e:output=flat:yaw={camera['yaw']}:pitch={camera['pitch']}:"
+                  f"h_fov={camera['hfov']}:v_fov={vfov(camera['hfov'], aspect)}:w=128:h=72")
+    result = subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-protocol_whitelist", "file",
+                             "-ss", str(at), "-i", str(source), "-map", f"0:{stream}",
+                             "-vf", projection, "-frames:v", "1", "-pix_fmt", "gray",
+                             "-f", "rawvideo", "pipe:1"], capture_output=True)
+    frame = result.stdout
+    if result.returncode or len(frame) != 128 * 72:
+        return None
+    # A missing projection edge is black across several rows beside exposed content.
+    if max(frame) < 48:
+        return None
+    edges = ((frame[:384], 128), (frame[-384:], 128),
+             (b"".join(frame[x::128] for x in range(3)), 72),
+             (b"".join(frame[x::128] for x in range(125, 128)), 72))
+    return any(all(sum(v <= 12 for v in edge[i:i + length]) >= .965 * length
+                   for i in range(0, len(edge), length)) for edge, length in edges)
+
+
+def fit_boxes(camera, people, aspect):
+    yaw, pitch = camera["yaw"], camera["pitch"]
+    forward, right, up = direction(yaw, pitch), direction(yaw + 90, 0), direction(yaw, pitch + 90)
+    extent = 0
+    for p in people:
+        left, top, right_edge, bottom = p["bbox"]
+        for x in (left, right_edge):
+            for y in (top, bottom):
+                ray = tile_ray({"tile": p["tile"], "x": x, "y": y})
+                depth = sum(a * b for a, b in zip(ray, forward))
+                if depth <= 0:
+                    return None
+                for axis, scale in ((right, 1), (up, aspect)):
+                    extent = max(extent, scale * abs(sum(a * b for a, b in zip(ray, axis))) / depth)
+    return {**camera, "hfov": max(30, math.degrees(2 * math.atan(1.08 * extent)))}
+
+
+def fit_recorded_interview(source, stream, window, aspect, fps, size=None):
+    people = [p for p in window["targets"] if p["kind"] == "person"]
+    if not window.get("interview") or len(people) != 2 or not all("bbox" in p for p in people):
+        return None
+    bounds = [tile_box_target(p) for p in people]
+    targets = [{"ray": tile_ray(p), "span": p["span"]} for p in bounds]
+    shared = shared_interview_view(*targets, aspect)
+    if shared is None:
+        if aspect >= 1:
+            return None
+        # Tall boxes can enclose a wide cone even when the actual pair fits in portrait.
+        center = unit(tuple(a + b for a, b in zip(targets[0]["ray"], targets[1]["ray"])))
+        camera = view({"ray": center, "span": 0}, wide=True)
+    else:
+        camera = shared
+    fitted = fit_boxes(camera, people, aspect)
+    if fitted is None or fitted["hfov"] >= camera["hfov"]:
+        return None
+    start, end = window["start"], window["end"]
+    times = [min(start + (end - start) * fraction, max(start, end - 1 / fps)) for fraction in (.25, .75)]
+    if times[1] - times[0] < 1 / fps:
+        return None
+    if shared and not all(sampled_border(source, stream, t, shared, aspect) is True for t in times):
+        return None
+    borders = [sampled_border(source, stream, t, fitted, aspect) for t in times]
+    if all(value is False for value in borders):
+        return fitted
+    if not size or aspect >= 1 or not all(value is True for value in borders):
+        return None
+    width, height = size
+    top = height // 4 * 2
+    if not top:
+        return None
+    panes = {}
+    for person, target, pane_height in zip(people, targets, (top, height - top)):
+        pane_aspect = width / pane_height
+        camera = fit_boxes(view(target), [person], pane_aspect)
+        if camera is None or camera["hfov"] > 120 or not all(
+                sampled_border(source, stream, t, camera, pane_aspect) is False for t in times):
+            return None
+        panes[person["id"]] = camera
+    return {"panes": panes}
+
+
+
+def threshold_delay(initial, steady, threshold):
+    """Time at which a rising exponentially smoothed score reaches a threshold."""
+    if initial >= threshold:
+        return 0
+    if steady <= threshold:
+        return math.inf
+    return SMOOTHING_SECONDS * math.log((steady - initial) / (steady - threshold))
+
+
 class Framing:
     def __init__(self, *, hold, margin, aspect, sigma, eye_distance):
         self.hold, self.margin = hold, margin
@@ -500,6 +621,7 @@ class Framing:
         self.speaker_since = 0
         self.speaker_until = None
         self.previous = None
+        self.comparison_key = None
         self.comparison_started = None
         self.inset_corner = None
         self.detail_candidate = (None, 0)
@@ -510,20 +632,28 @@ class Framing:
             start, end = window["start"], window["end"]
             self.hold_previous = False
             self.selection_onset = None
+            self.comparison_switch = None
+            previous_corner = self.inset_corner
             choice = self.choose(window)
-            waiting = self.selection_onset if choice[0] in ("detail", "split", "inset") else None
+            chosen_corner = self.inset_corner
+            waiting = self.selection_onset
             if self.hold_previous:
                 old = self.previous
                 waiting = self.supported_until, (*old[:3], "holding through brief uncertainty", old[4] * .8)
-            if waiting is not None:
-                deadline, interim = waiting
+            for transition in (waiting, self.comparison_switch):
+                if transition is None:
+                    continue
+                deadline, interim = transition
                 boundary = min(end, math.ceil(deadline * fps - 1e-8) / fps)
                 if end - boundary < 1 / fps - 1e-8:
                     boundary = end
                 if boundary > start:
+                    if interim[0] == "inset":
+                        self.inset_corner = previous_corner
                     yield start, boundary, interim
                     start = boundary
             if start < end:
+                self.inset_corner = chosen_corner
                 yield start, end, choice
 
     def choose(self, window):
@@ -532,6 +662,8 @@ class Framing:
         self.worksite_evidence = None
         targets = observed_targets(window, self.sigma, self.eye_distance)
         self.last.update({ident: target for ident, target in targets.items() if target["visibility"] >= .45})
+        initial_scores = self.smoothed.copy()
+        steady_scores = {}
         for ident in self.smoothed.keys() | targets.keys():
             target = targets.get(ident, defaultdict(float))
             instant = target["visibility"] * (.35 * target["contact"] + .18 * target["tool_motion"]
@@ -540,10 +672,12 @@ class Framing:
             # Keep moderate contact and competing sites subject to the normal support gates.
             if not window.get("gaze"):
                 instant = max(instant, target["visibility"] * .48 * target["contact"] ** 2)
-            weight = 1 - math.exp(-dt / .65)
+            steady_scores[ident] = instant
+            weight = 1 - math.exp(-dt / SMOOTHING_SECONDS)
             self.smoothed[ident] += weight * (instant - self.smoothed[ident])
         selectable = [ident for ident, t in targets.items()
                       if t["kind"] in ("object", "label") and t["visibility"] >= .45]
+        previous_lock = self.lock
         for gesture in ("point", "present"):
             candidates = sorted(selectable, key=lambda ident: targets[ident][gesture], reverse=True)
             best = candidates[0] if candidates else None
@@ -559,7 +693,7 @@ class Framing:
                 self.lock, self.lock_seen = (best, gesture), end
                 if gesture == "point" and (not self.points or self.points[-1][0] != best):
                     self.points = [entry for entry in self.points if start - entry[1] < 15][-1:]
-                    self.points.append((best, start))
+                    self.points.append((best, since + self.hold))
         if self.lock:
             ident, gesture = self.lock
             current = targets.get(ident)
@@ -587,58 +721,134 @@ class Framing:
         elif offset == "low":
             wide["pitch"] = max(-85, wide["pitch"] - 8)
 
+        def wait_for_gesture(deadline):
+            if deadline <= start:
+                return None
+            prior_view = self.previous or ("overview", area_ids, [wide], "", .25)
+            return deadline, (*prior_view[:3], "waiting for sustained gesture", prior_view[4])
+
         if window.get("compare") and len(self.points) == 2 and start - self.points[-1][1] < 8:
             entries = [ident for ident, _ in self.points]
             if all(ident in targets and targets[ident]["visibility"] >= .55 for ident in entries):
+                self.selection_onset = wait_for_gesture(self.points[-1][1])
                 if self.split and all(targets[ident]["span"] <= 45 for ident in entries):
+                    self.comparison_key = None
                     views = [view(targets[ident], aspect=self.aspect / 2) for ident in entries]
                     return "split", entries, views, "two pointed targets in explanation order", .8
                 views = [view(targets[ident], aspect=self.aspect) for ident in entries]
-                if self.comparison_started is None:
-                    self.comparison_started = start
-                index = int(start - self.comparison_started >= 1.5)
-                return "detail", [entries[index]], [views[index]], "sequential comparison", .8
-        self.comparison_started = None
+                pair = tuple(self.points)
+                if self.comparison_key != pair:
+                    self.comparison_key = pair
+                    self.comparison_started = max(start, self.points[-1][1])
+                switch = self.comparison_started + 1.5
+                first = "detail", [entries[0]], [views[0]], "sequential comparison", .8
+                if end <= switch:
+                    return first
+                if start < switch:
+                    self.comparison_switch = switch, first
+                return "detail", [entries[1]], [views[1]], "sequential comparison", .8
+        self.comparison_key = None
 
         interview = self.interview_choice(window, targets)
         if interview:
             return interview
 
-        best = sorted(selectable, key=lambda ident: self.smoothed[ident], reverse=True)
-        if best and window.get("gaze"):
-            leading = targets[best[0]]
-            self.worksite_evidence = {"target": best[0], "contact": leading["contact"],
-                                      "visibility": leading["visibility"],
-                                      "gaze_fit": [round(value, 4) for value in leading["gaze_samples"]],
-                                      "gaze_fit_bounds": [round(value, 4) for value in leading["gaze_bounds"]]}
+        # Contact and tool motion can sustain an otherwise convincing but unattended site.
+        # A Gaussian fit below exp(-3²/2) rules it out across all sampled rays and depths.
+        work_candidates = [ident for ident in selectable
+                           if not (window.get("gaze") and targets[ident]["contact"] > 0
+                                   and targets[ident]["gaze_bounds"][1] < math.exp(-4.5))]
+        best = sorted(work_candidates, key=lambda ident: self.smoothed[ident], reverse=True)
+        if self.lock:
+            evidence_id = self.lock[0]
+        elif best:
+            evidence_id = best[0]
+        else:
+            evidence_id = max(selectable, key=self.smoothed.get, default=None)
+        if evidence_id in selectable:
+            leading = targets[evidence_id]
+            self.worksite_evidence = {"target": evidence_id, "contact": leading["contact"],
+                                      "visibility": leading["visibility"], "tool_motion": leading["tool_motion"]}
+            if len(best) >= 2 and not self.lock:
+                self.worksite_evidence["competition"] = {
+                    "source_end_seconds": end,
+                    "score_lead": self.smoothed[best[0]] - self.smoothed[best[1]],
+                    "required_lead": self.margin,
+                }
+            if window.get("gaze"):
+                self.worksite_evidence.update(
+                    gaze_fit=[round(value, 4) for value in leading["gaze_samples"]],
+                    gaze_fit_bounds=[round(value, 4) for value in leading["gaze_bounds"]])
+            if self.lock:
+                gesture = self.lock[1]
+                self.worksite_evidence[gesture] = leading[gesture]
             if leading["depth"]:
                 low, high = leading["depth"]
                 self.worksite_evidence["depth_metres"] = [low, (low + high) / 2, high]
-        supported = bool(best) and self.smoothed[best[0]] >= .38
+        supported = bool(best) and self.smoothed[best[0]] >= SUPPORT_THRESHOLD
         potential = best[0] if supported and (len(best) == 1 or
                      self.smoothed[best[0]] - self.smoothed[best[1]] >= self.margin) else None
         prior, since = self.detail_candidate
-        self.detail_candidate = potential, since if prior == potential else start
+        # Strong continuous contact already supports a candidate from its first
+        # observation; both the hold and the filtered threshold must be met.
+        strong_site = (len(best) == 1 and targets[best[0]]["contact"] > 0
+                       and (steady_scores[best[0]] > SUPPORT_THRESHOLD or supported))
+        candidate = best[0] if strong_site else potential
+
+        def depth_score(ident, bound):
+            observed = targets[ident]
+            return self.smoothed[ident] + .24 * observed["visibility"] * (
+                observed["gaze_bounds"][bound] - observed["gaze"])
+
+        if not self.lock and candidate is not None:
+            ident = candidate
+            target = targets[ident]
+            lowest = depth_score(ident, 0)
+            can_change_target = any(depth_score(rival, 1) > lowest for rival in best if rival != ident)
+            if can_change_target or target["gaze_bounds"][1] - target["gaze_bounds"][0] > .45:
+                # Ambiguous geometry cannot count toward continuous confirmation.
+                self.detail_candidate = None, end
+                return "overview", area_ids or [ident], [wide if area else view(target, wide=True, aspect=self.aspect)], "depth changes gaze agreement", .35
+
+        onset = since if prior == candidate else start
+        if potential is not None and len(best) > 1 and prior != potential:
+            # The lead over each rival follows the same exponential as the
+            # individual scores. Start the hold once every required lead exists.
+            delays = [threshold_delay(initial_scores[potential], steady_scores[potential], SUPPORT_THRESHOLD)]
+            for rival in best[1:]:
+                delays.append(threshold_delay(initial_scores[potential] - initial_scores[rival],
+                                              steady_scores[potential] - steady_scores[rival], self.margin))
+            onset = start + max(delays)
+        self.detail_candidate = candidate, onset
+        confirmed_at = onset + self.hold
+        if strong_site:
+            confirmed_at = max(confirmed_at, start + threshold_delay(
+                initial_scores[candidate], steady_scores[candidate], SUPPORT_THRESHOLD))
         continuing = (potential is not None and start < self.supported_until and self.previous
                       and self.previous[0] in ("detail", "split", "inset")
                       and (self.previous[1] == [potential]
                            or self.previous[1] == [window.get("host"), potential]))
         if self.lock:
             ident, gesture = self.lock
+            if self.lock != previous_lock:
+                _, since = self.pending[gesture]
+                self.selection_onset = wait_for_gesture(since + self.hold)
             target = self.last[ident]
             confidence = max(.65, target[gesture])
             reason = "held pointing selection" if gesture == "point" else "presented object"
-        elif potential and (end - self.detail_candidate[1] >= self.hold or continuing):
+        elif potential and (end >= confirmed_at or continuing):
             ident = potential
             if not continuing:
-                self.selection_onset = (self.detail_candidate[1] + self.hold,
+                self.selection_onset = (confirmed_at,
                                      ("overview", area_ids, [wide], "waiting for sustained contact", .25))
             target, confidence = targets[ident], self.smoothed[ident]
             reason = "sustained support for the selected target"
         else:
             if self.previous and self.previous[0] in ("detail", "split", "inset") and start < self.supported_until:
                 self.hold_previous = True
-            if not best:
+            if not best and selectable:
+                reason = "gaze points away from visible contact sites"
+            elif not best:
                 reason = "no sufficiently visible object or label"
             elif not supported:
                 reason = "insufficient support for the leading target"
@@ -647,17 +857,6 @@ class Framing:
             else:
                 reason = "leading target has not held long enough"
             return "overview", area_ids, [wide], reason, .25
-        def depth_score(candidate, bound):
-            observed = targets[candidate]
-            return self.smoothed[candidate] + .24 * observed["visibility"] * (
-                observed["gaze_bounds"][bound] - observed["gaze"])
-
-        if not self.lock and ident in targets:
-            lowest = depth_score(ident, 0)
-            can_change_target = any(depth_score(candidate, 1) > lowest
-                                    for candidate in best if candidate != ident)
-            if can_change_target or target["gaze_bounds"][1] - target["gaze_bounds"][0] > .45:
-                return "overview", area_ids or [ident], [wide if area else view(target, wide=True, aspect=self.aspect)], "depth changes gaze agreement", .35
         self.supported_until = end + .9
         if target["kind"] == "label":
             corner = window.get("inset_corner")
@@ -665,6 +864,8 @@ class Framing:
                 self.inset_corner = corner
                 reading_view = {**view(target), "hfov": max(8, min(30, target["span"] * 1.5))}
                 return "inset", [ident], [wide, reading_view], "visible sharp label with clear inset corner", confidence
+            if not self.lock:
+                self.selection_onset = None
             return "overview", [ident], [wide], "label unreadable or no clear inset area", .35
         host = window.get("host")
         if (window.get("explanation") and self.split and host in targets
@@ -684,6 +885,21 @@ class Framing:
         if speaker != self.speaker or self.speaker_until != window["start"]:
             self.speaker, self.speaker_since = speaker, window["start"]
         self.speaker_until = window["end"]
+        if len(people) == 1:
+            ident = people[0]
+            if window.get("interview"):
+                self.interview = True
+                if ident not in self.people:
+                    self.people = [ident]
+            if window.get("interview") or (self.interview and ident in self.people and speaker == ident):
+                person = targets[ident]
+                wide = "overview", people, [view(person, wide=True, aspect=self.aspect)], "single interview participant in view", .65
+                deadline = self.speaker_since + .9
+                if speaker is None or deadline >= window["end"]:
+                    return wide
+                if window["start"] < deadline:
+                    self.selection_onset = deadline, wide
+                return "detail", people, [view(person, aspect=self.aspect)], "sustained visible speaker", .8
         if len(people) != 2:
             return None
         if window.get("interview") or (self.speaker in people and self.people and speaker in people
@@ -694,12 +910,10 @@ class Framing:
                 self.people = [speaker]
             return None
         if len(self.people) != 2 or set(self.people) != set(people):
+            if speaker not in self.people:
+                self.speaker_since = window["start"]
             self.people = list(people)
-            self.speaker_since = window["start"]
         one, two = (targets[ident] for ident in self.people)
-        separation = angle(one["ray"], two["ray"])
-        both = unit(tuple(a + b for a, b in zip(one["ray"], two["ray"])))
-        coverage = separation + max(one["span"], two["span"])
         deadline = self.speaker_since + .9
         if window["start"] < deadline or speaker is None:
             if window.get("backchannel") and self.previous:
@@ -707,8 +921,14 @@ class Framing:
             if (speaker is not None and self.previous and self.previous[0] == "detail"
                     and self.previous[1] and self.previous[1][0] in people):
                 interim = (*self.previous[:3], "waiting for sustained visible speech", self.previous[4])
-            elif coverage <= 85:
-                interim = "overview", self.people[:], [view({"ray": both, "span": coverage}, wide=True)], "shared interview view", .8
+            elif (fitted := window.get("_recorded_interview")) is not None:
+                if "panes" in fitted:
+                    views = [fitted["panes"][ident] for ident in self.people]
+                    interim = "stacked", self.people[:], views, "portrait pair inside sampled picture edges", .8
+                else:
+                    interim = "overview", self.people[:], [fitted], "shared interview inside sampled picture edges", .8
+            elif (shared := shared_interview_view(one, two, self.aspect)) is not None:
+                interim = "overview", self.people[:], [shared], "shared interview view", .8
             elif self.split:
                 views = [view(person, aspect=self.aspect / 2) for person in (one, two)]
                 interim = "split", self.people[:], views, "fixed interview sides", .8
@@ -752,6 +972,9 @@ def plan_segments(windows, *, hold, margin, size, sigma=20, eye_distance=1, fps=
             half = width // 4 * 2
             pane_width = (half if index == 0 else width - half) if layout == "split" else width
             pane_height = height
+            if layout == "stacked":
+                top = height // 4 * 2
+                pane_height = top if index == 0 else height - top
             if layout == "inset" and index == 1:
                 pane_width, pane_height = width // 6 * 2, height // 6 * 2
             entry = {**initial, "vfov": vfov(initial["hfov"], pane_width / pane_height)}
@@ -765,9 +988,10 @@ def plan_segments(windows, *, hold, margin, size, sigma=20, eye_distance=1, fps=
                    "framing_diagnostics": {"layout": layout, "target_regions": ids,
                                            "relative_confidence": round(confidence, 3),
                                            "reason": reason, "views": diagnostics}}
-        if framing.worksite_evidence is not None:
+        if framing.worksite_evidence is not None and (
+                layout == "overview" or framing.worksite_evidence["target"] in ids):
             segment["framing_diagnostics"]["worksite_evidence"] = framing.worksite_evidence
-        if layout in ("split", "inset"):
+        if layout in ("split", "stacked", "inset"):
             segment["spherical_layout"] = {"kind": layout, "views": cameras}
             if layout == "inset":
                 segment["spherical_layout"]["corner"] = framing.inset_corner
@@ -926,12 +1150,14 @@ def add_auto_reframe_command(commands, probe, read, save, timed_words, notes_for
             if evidence["version"] != 1:
                 raise ValueError("Unsupported observation format version")
             windows = evidence["windows"]
-            for window in windows:
-                window["targets"] = [tile_box_target(target) for target in window["targets"]]
         else:
             windows = list(analysis_windows(args, source, stream["index"], duration, words, notes))
         check_windows(windows, duration)
         aligned = align_windows(windows, duration, args.fps)
+        for window in aligned:
+            window["_recorded_interview"] = fit_recorded_interview(source, stream["index"], window,
+                                                                  size[0] / size[1], args.fps, size)
+            window["targets"] = [tile_box_target(target) for target in window["targets"]]
         segments = plan_segments(aligned, hold=args.hold, margin=args.margin, size=size,
                                  sigma=args.gaze_sigma, eye_distance=args.eye_distance, fps=args.fps)
         if args.hash:

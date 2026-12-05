@@ -16,6 +16,30 @@ def check_pinned_sources(plan, rows_by_file):
             raise ValueError(f"Editorial choice {index} source_hash does not match the footage: {filename}")
 
 
+def static_view(camera, index):
+    if not isinstance(camera, dict) or camera.keys() - {"yaw", "pitch", "roll", "hfov"}:
+        raise ValueError(f"Editorial choice {index} needs static virtual-camera settings.")
+    return {**camera, "projection": "equirectangular"}
+
+
+def camera_override(choice, index):
+    if "spherical_layout" not in choice:
+        if "reframe" in choice:
+            return {"reframe": static_view(choice["reframe"], index)}
+        return None
+    if "reframe" in choice:
+        raise ValueError(f"Editorial choice {index} specifies two camera layouts.")
+    layout = choice["spherical_layout"]
+    if not isinstance(layout, dict) or layout.get("kind") not in ("split", "stacked", "inset"):
+        raise ValueError(f"Editorial choice {index} needs a supported spherical layout.")
+    fields = {"kind", "views", "corner"} if layout["kind"] == "inset" else {"kind", "views"}
+    if layout.keys() != fields or not isinstance(layout["views"], list) or len(layout["views"]) != 2:
+        raise ValueError(f"Editorial choice {index} needs two views and the fields for its layout.")
+    if "corner" in layout and layout["corner"] not in ("top-left", "top-right", "bottom-left", "bottom-right"):
+        raise ValueError(f"Editorial choice {index} needs a valid inset corner.")
+    return {"spherical_layout": {**layout, "views": [static_view(v, index) for v in layout["views"]]}}
+
+
 def apply_agent_plan(edit, rows, plan, fps):
     if (not isinstance(plan, dict) or type(plan.get("version")) is not int or plan["version"] != 1
             or plan.keys() - {"version", "summary", "choices", "unused_takes"}):
@@ -29,7 +53,7 @@ def apply_agent_plan(edit, rows, plan, fps):
     output, audit = [], []
     for index, choice in enumerate(choices, 1):
         if (not isinstance(choice, dict) or not {"file", "start", "end", "reason"} <= choice.keys()
-                or choice.keys() - {"file", "start", "end", "reason", "source_hash", "reframe", "match_action"}):
+                or choice.keys() - {"file", "start", "end", "reason", "source_hash", "reframe", "spherical_layout", "match_action"}):
             raise ValueError(f"Editorial choice {index} needs a file, source times and reason.")
         filename, first, last, reason = (choice[key] for key in ("file", "start", "end", "reason"))
         if not isinstance(filename, str) or filename not in by_file:
@@ -42,10 +66,7 @@ def apply_agent_plan(edit, rows, plan, fps):
         if not (sources and sources[0]["start"] <= first < last <= sources[-1]["end"] + 1e-6):
             raise ValueError(f"Editorial choice {index} falls outside its original source.")
         last = min(last, sources[-1]["end"])
-        camera = choice.get("reframe")
-        if "reframe" in choice and (not isinstance(camera, dict)
-                                    or camera.keys() - {"yaw", "pitch", "roll", "hfov"}):
-            raise ValueError(f"Editorial choice {index} needs static virtual-camera settings.")
+        camera = camera_override(choice, index)
         sync = None
         if "match_action" in choice:
             cue = choice["match_action"]
@@ -71,10 +92,12 @@ def apply_agent_plan(edit, rows, plan, fps):
             if camera is not None:
                 if "reframe" not in source and "spherical_layout" not in source:
                     raise ValueError(f"Editorial choice {index} needs stitched 360 footage for a virtual camera.")
+                segment.pop("reframe", None)
                 segment.pop("spherical_layout", None)
                 segment["editorial"]["camera_override"] = True
-                segment["reframe"] = {**camera, "projection": "equirectangular"}
-                segment["framing_diagnostics"] = {"layout": "single", "reason": reason.strip()}
+                segment.update(camera)
+                kind = camera["spherical_layout"]["kind"] if "spherical_layout" in camera else "single"
+                segment["framing_diagnostics"] = {"layout": kind, "reason": reason.strip()}
             output.append(segment)
         audit.append({**choice, "clip": ident, "start": first, "end": last})
 

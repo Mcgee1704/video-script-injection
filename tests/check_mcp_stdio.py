@@ -73,6 +73,28 @@ async def check():
             assert handoff["parent_preview_sha256"] == hashlib.sha256(raw_plan).hexdigest()
             assert handoff["segments"][0]["camera"] == {"layout": "single", "views": [
                 {"yaw": -130, "pitch": 0, "roll": 0, "hfov": 90, "keyframes": [{"time": .5, "hfov": 70}]}]}
+            camera_plan["segments"][0]["framing_diagnostics"] = {"reason": "sustained support for the selected target",
+                "target_regions": ["private filename"], "worksite_evidence": {
+                    "contact": 1, "target": "private filename", "visibility": "private filename",
+                    "gaze_fit_bounds": [0.8, 1]}}
+            (parent / "preview-plan.json").write_text(json.dumps(camera_plan))
+            result = await client.call_tool("get_revision_context", {"base": str(parent), "include_camera": True})
+            assert not result.isError and "private" not in result.content[0].text
+            shot, = json.loads(result.content[0].text)["segments"]
+            assert shot["hfov_delta_range"] == [-62, 30]
+            assert shot["camera_decision"] == {"reason": "sustained support for the selected target",
+                                               "contact": 1, "gaze_fit_bounds": [.8, 1]}
+            camera_plan["segments"][0]["framing_diagnostics"]["worksite_evidence"]["target"] = "other private object"
+            (parent / "preview-plan.json").write_text(json.dumps(camera_plan))
+            result = await client.call_tool("get_revision_context", {"base": str(parent), "include_camera": True})
+            assert not result.isError
+            shot, = json.loads(result.content[0].text)["segments"]
+            assert shot["camera_decision"] == {"reason": "sustained support for the selected target"}
+            camera_plan["segments"][0]["framing_diagnostics"]["reason"] = "private narrative"
+            (parent / "preview-plan.json").write_text(json.dumps(camera_plan))
+            result = await client.call_tool("get_revision_context", {"base": str(parent), "include_camera": True})
+            assert not result.isError and "private" not in result.content[0].text
+            assert "camera_decision" not in json.loads(result.content[0].text)["segments"][0]
             camera_plan["clips"] = {"private filename": {"ambience": [
                 {"start": .5, "end": 2, "donor_start": 9, "donor_gain_db": -6},
                 {"start": 5, "end": 6, "donor_start": 10}]}}
@@ -92,6 +114,12 @@ async def check():
             assert not reply.isError and block.type == "audio" and block.mimeType == "audio/wav"
             with wave.open(io.BytesIO(base64.b64decode(block.data)), "rb") as reader:
                 assert reader.getframerate() == 16000 and reader.readframes(reader.getnframes()) == samples
+            transcript = root / "feedback.json"
+            payload = {"text": "Keep the return shot.", "audio_sha256": hashlib.sha256(note.read_bytes()).hexdigest()}
+            transcript.write_text(json.dumps({**payload, "private_metadata": "withheld"}))
+            args = {"request_audio": str(note), "transcript": str(transcript)}
+            result = await client.call_tool("get_revision_transcript", args)
+            assert not result.isError and json.loads(result.content[0].text) == payload
             # A phone-style movie with a trailing index must support backward seeks.
             movie_note = root / "feedback.mov"
             subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
@@ -103,6 +131,8 @@ async def check():
             assert not reply.isError, reply.content
             with wave.open(io.BytesIO(base64.b64decode(reply.content[0].data))) as reader:
                 assert reader.readframes(reader.getnframes()) == samples
+            mismatch = await client.call_tool("get_revision_transcript", {**args, "request_audio": str(movie_note)})
+            assert mismatch.isError and payload["text"] not in mismatch.content[0].text
             fake_movie = root / "playlist.mp4"
             fake_movie.write_text("ffconcat version 1.0\nfile note.wav\n")
             rejected = await client.call_tool("get_revision_audio", {"request_audio": str(fake_movie)})
@@ -122,6 +152,18 @@ async def check():
                                                                   "output": str(root / "catalog-evidence")})
             assert not inspection.isError, inspection.content
             inventory = inspection.content[0].text
+            received = root / "received"
+            received.mkdir()
+            original = (footage / "demo.mp4").read_bytes()
+            renamed = received / "take.bin"
+            renamed.write_bytes(bytes(len(original)))
+            restored = root / "restored"
+            transfer = {"inventory": inventory, "candidates": str(received), "output": str(restored)}
+            rejected = await client.call_tool("restore_sources", transfer)
+            assert rejected.isError and not restored.exists()
+            renamed.write_bytes(original)
+            accepted = await client.call_tool("restore_sources", transfer)
+            assert not accepted.isError and (restored / "demo.mp4").read_bytes() == original
             result = await client.call_tool("get_source_catalog", {"inventory": inventory, "limit": 1})
             catalog = json.loads(result.content[0].text)
             source, = catalog["sources"]
@@ -183,6 +225,26 @@ async def check():
             assert not late.isError, late.content
             with wave.open(io.BytesIO(base64.b64decode(late.content[1].data)), "rb") as excerpt:
                 assert excerpt.readframes(excerpt.getnframes()) == raw[117600 * 4:136800 * 4]
+            # Resampling an approved excerpt must not mix in adjacent private samples.
+            excerpts = []
+            for name, outside in (("plus", .7), ("minus", -.7)):
+                folder = root / name
+                folder.mkdir()
+                sound = f"aevalsrc='if(between(n,11025,22049),.15*sin(2*PI*370*t),{outside})':s=44100:d=1"
+                subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=64x32:r=24:d=1",
+                                "-f", "lavfi", "-i", sound, "-c:v", "libx264", "-c:a", "pcm_s16le",
+                                str(folder / "example.mkv")], check=True)
+                inspected = await client.call_tool("inspect_footage", {"source": str(folder),
+                                                   "output": str(root / (name + "-inventory"))})
+                inventory = inspected.content[0].text
+                row, = json.loads(Path(inventory).read_bytes())["sources"]
+                response = await client.call_tool("get_source_audio", {"source": str(folder), "inventory": inventory,
+                                                  "clip": row["clip"], "start_seconds": .25, "end_seconds": .5})
+                assert not response.isError, response.content
+                with wave.open(io.BytesIO(base64.b64decode(response.content[1].data)), "rb") as excerpt:
+                    assert (excerpt.getnframes(), excerpt.getframerate(), excerpt.getnchannels()) == (12000, 48000, 2)
+                    excerpts.append(excerpt.readframes(12000))
+            assert any(excerpts[0]) and excerpts[0] == excerpts[1], "Unapproved audio influenced the excerpt"
             # Matroska seeks to the first video keyframe even for an input seek of zero.
             early_folder = root / "mic-before-picture"
             early_folder.mkdir()
@@ -340,6 +402,21 @@ async def check():
             outside = await client.call_tool("get_panorama_sample", {"source": str(panorama / "demo.mp4"),
                                                                     "source_seconds": 2})
             assert outside.isError
+            seeds = [{"id": name, "kind": "person", "tile": 0, "bbox": box}
+                     for name, box in [("A", [.2, .3, .4, .7]), ("B", [.6, .3, .8, .7])]]
+            tracked = await client.call_tool("track_interview_pair", {"source": str(panorama / "demo.mp4"),
+                "seeds": seeds, "output": str(root / "pair.json")})
+            assert not tracked.isError, tracked.content
+            observations_path = tracked.content[0].text
+            windows = json.loads(Path(observations_path).read_text())["windows"]
+            assert windows[0]["targets"][0]["id"] == "A" and windows[-1]["end"] == 2
+            portrait = root / "portrait"
+            paired = await client.call_tool("first_cut", {"source": str(panorama), "output": str(portrait),
+                "stitched": ["demo.mp4"], "observations": {"demo.mp4": observations_path},
+                "size": "180x320", "fps": 24})
+            assert not paired.isError, paired.content
+            measured = json.loads((portrait / "export-check.json").read_text())["measurements"]
+            assert measured["size"] == [180, 320] and measured["fps"] == 24
             bench = {"id": "bench", "kind": "area", "tile": 1, "x": .5, "y": .5,
                      "visibility": 1, "span": 60}
             observations = {"version": 1, "windows": [{"start": 0, "end": 2, "targets": [bench]}]}
@@ -444,6 +521,10 @@ async def check():
             assert mapping["parent"] == {"base": str(first), "omitted": [],
                                          "fingerprints_checked": ["parent_timeline_sha256", "parent_preview_sha256"]}
             assert mapping["segments"][0]["parent_segment"] == 0
+            portable = await client.call_tool("get_revision_context", {"base": str(revised), "include_parent_shots": True})
+            assert not portable.isError, portable.content
+            handoff = json.loads(portable.content[0].text)
+            assert "base" not in handoff["parent"] and handoff["segments"] == mapping["segments"]
             compared = await client.call_tool("compare_audio_protection", {"reference": str(first), "candidate": str(revised)})
             assert not compared.isError, compared.content
             assert json.loads(compared.content[0].text)["potential_exposures"] == []

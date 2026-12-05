@@ -14,7 +14,7 @@ if __package__:
     from .picture_transitions import validate_picture_joins
     from .audio_finish import tone_filters
     from .visual_effects import compile_effects
-    from .sphere_reframe import compile_layout, shift_field_of_view
+    from .sphere_reframe import compile_layout, field_of_view_shift_range, shift_field_of_view
     from .render_storage import DEFAULT_RESERVE_MIB, check_workspace_space
     from .first_cut import merge_ranges, render_preview, withheld_in_segments
     from .local_model_review import MAX_CONTEXT_BYTES, json_object, local_model, ollama
@@ -24,7 +24,7 @@ else:
     from picture_transitions import validate_picture_joins
     from audio_finish import tone_filters
     from visual_effects import compile_effects
-    from sphere_reframe import compile_layout, shift_field_of_view
+    from sphere_reframe import compile_layout, field_of_view_shift_range, shift_field_of_view
     from render_storage import DEFAULT_RESERVE_MIB, check_workspace_space
     from first_cut import merge_ranges, render_preview, withheld_in_segments
     from local_model_review import MAX_CONTEXT_BYTES, json_object, local_model, ollama
@@ -69,13 +69,69 @@ REVISION_SCHEMA = {
 }
 
 
+# Imported camera plans can contain arbitrary editorial text and identifying region names.
+PUBLIC_CAMERA_REASONS = frozenset((
+    "waiting for sustained gesture", "waiting for sustained contact", "sustained support for the selected target",
+    "holding through brief uncertainty", "gaze points away from visible contact sites",
+    "no sufficiently visible object or label", "insufficient support for the leading target",
+    "competing targets too close in score", "leading target has not held long enough",
+    "depth changes gaze agreement", "held pointing selection", "presented object",
+    "two pointed targets in explanation order", "sequential comparison", "explanation during work",
+    "visible sharp label with clear inset corner", "label unreadable or no clear inset area",
+    "holding through short interjection", "waiting for sustained visible speech", "shared interview view",
+    "fixed interview sides", "holding interview framing", "portrait interview opening",
+    "simultaneous interview reaction", "sustained visible speaker", "single interview participant in view", "requested field-of-view adjustment",
+    "requested revision", "inventory insertion, forward overview",
+))
+
+
+def camera_decision(segment):
+    diagnostics = segment.get("framing_diagnostics")
+    if not isinstance(diagnostics, dict):
+        return None
+    reason = diagnostics.get("reason")
+    if not isinstance(reason, str) or reason not in PUBLIC_CAMERA_REASONS:
+        return None
+    decision = {"reason": reason}
+    if reason == "requested field-of-view adjustment":
+        delta = diagnostics.get("hfov_delta")
+        if type(delta) in (int, float) and 0 < abs(delta) <= 112:
+            decision["hfov_delta"] = delta
+    evidence = diagnostics.get("worksite_evidence")
+    if isinstance(evidence, dict):
+        # Earlier plans could pair a pointed view with observations from another object.
+        # Wide views may legitimately explain a candidate which was considered and rejected.
+        regions = diagnostics.get("target_regions")
+        if (diagnostics.get("layout") != "overview"
+                and (not isinstance(regions, list) or evidence.get("target") not in regions)):
+            return decision
+        for key in ("contact", "visibility", "tool_motion", "point", "present"):
+            value = evidence.get(key)
+            if type(value) in (int, float) and 0 <= value <= 1:
+                decision[key] = value
+        competition = evidence.get("competition")
+        if isinstance(competition, dict):
+            end = competition.get("source_end_seconds")
+            lead = competition.get("score_lead")
+            required = competition.get("required_lead")
+            if (type(end) in (int, float) and math.isfinite(end) and end >= 0
+                    and all(type(n) in (int, float) and 0 <= n <= 1 for n in (lead, required))):
+                decision["competition"] = {"source_end_seconds": end, "score_lead": lead, "required_lead": required}
+        bounds = evidence.get("gaze_fit_bounds")
+        if (isinstance(bounds, list) and len(bounds) == 2
+                and all(type(value) in (int, float) for value in bounds)
+                and 0 <= bounds[0] <= bounds[1] <= 1):
+            decision["gaze_fit_bounds"] = bounds
+    return decision
+
+
 def camera_context(segment):
     """Expose only projection geometry, including inherited keyframe changes."""
     layout = segment.get("spherical_layout")
     if layout is None and "reframe" not in segment:
         return None
     kind = layout["kind"] if layout is not None else "single"
-    if kind not in ("single", "split", "inset"):
+    if kind not in ("single", "split", "stacked", "inset"):
         raise ValueError("Unknown camera layout.")
     output = {"layout": kind, "views": []}
     if kind == "inset":
@@ -131,7 +187,7 @@ def timeline_context(base):
                               "segments": shots}
 
 
-def parent_cut_context(base, review, timeline, shots):
+def parent_cut_context(base, review, timeline, shots, include_camera=False):
     if "parent" not in review:
         return None
     parent = (base / review["parent"]).resolve()
@@ -140,8 +196,10 @@ def parent_cut_context(base, review, timeline, shots):
     parent_review, parent_timeline, parent_context = timeline_context(parent)
     changes = json.loads((base / "changes.json").read_bytes())
     recorded = review.get("parent_fingerprints", {})
+    parent_plan = None
     if "parent_preview_sha256" in recorded or "parent_preview_sha256" in changes:
-        parent_context["parent_preview_sha256"] = hashlib.sha256((parent / "preview-plan.json").read_bytes()).hexdigest()
+        raw_plan = (parent / "preview-plan.json").read_bytes()
+        parent_context["parent_preview_sha256"] = hashlib.sha256(raw_plan).hexdigest()
     if "parent_film_sha256" in recorded or "parent_film_sha256" in changes:
         parent_context["parent_film_sha256"] = file_sha256(parent / parent_review["preview"])
     checked = []
@@ -151,6 +209,8 @@ def parent_cut_context(base, review, timeline, shots):
                 raise ValueError(f"The recorded parent has changed ({key}).")
         if key in changes or key in recorded:
             checked.append(key)
+    if include_camera and "parent_preview_sha256" in checked:
+        parent_plan = json.loads(raw_plan)["segments"]
     original = parent_timeline["segments"]
     kept = set()
     for entry, current, shot in zip(changes["segments"], timeline["segments"], shots, strict=True):
@@ -164,13 +224,20 @@ def parent_cut_context(base, review, timeline, shots):
         if type(index) is not int or not 0 <= index < len(original) or original[index]["clip"] != current["clip"]:
             raise ValueError("The revision refers to a different parent shot.")
         shot["parent_segment"] = index
+        if parent_plan is not None:
+            if len(parent_plan) != len(original) or parent_plan[index]["clip"] != current["clip"]:
+                raise ValueError("The parent camera plan and timeline refer to different segments.")
+            previous_decision = camera_decision(parent_plan[index])
+            if previous_decision:
+                shot["parent_camera_decision"] = previous_decision
         kept.add(index)
     omitted = [shot for shot in parent_context["segments"] if shot["from"] not in kept]
     return {"base": str(parent), "fingerprints_checked": checked, "omitted": omitted}
 
 
 def revision_context(base, include_camera=False, include_sound=False, include_sync=False, include_joins=False,
-                     include_parent=False, include_film_hash=False, include_request=False, include_effects=False):
+                     include_parent=False, include_film_hash=False, include_request=False, include_effects=False,
+                     include_parent_shots=False):
     """Project a verified timeline onto the numeric fields a remote planner needs."""
     review, timeline, context = timeline_context(base)
     if include_request and isinstance(review.get("request"), str):
@@ -242,6 +309,10 @@ def revision_context(base, include_camera=False, include_sound=False, include_sy
                 camera = camera_context(segment)
                 if camera is not None:
                     shot["camera"] = camera
+                    shot["hfov_delta_range"] = field_of_view_shift_range(camera["views"])
+                    decision = camera_decision(segment)
+                    if decision is not None:
+                        shot["camera_decision"] = decision
                     index = shot["from"]
                     if index and index - 1 not in transitions:
                         prior = shots[index - 1]
@@ -263,8 +334,13 @@ def revision_context(base, include_camera=False, include_sound=False, include_sy
                                                       "source_seconds": incoming}
             if include_sound:
                 shot["sound"] = sound_context(segment, plan["clips"][segment["clip"]], shot["source_seconds"])
-    if include_parent:
-        context["parent"] = parent_cut_context(base, review, timeline, shots)
+    if include_parent or include_parent_shots:
+        parent = parent_cut_context(base, review, timeline, shots, include_camera)
+        if include_parent_shots and parent is not None:
+            del parent["base"]
+            for shot in shots:
+                shot.pop("inventory_clip", None)
+        context["parent"] = parent
     return context
 
 
@@ -529,6 +605,20 @@ def protect_roll_audio(parent, preview, review, rows):
         # Keep existing mute edges intact: a reviewed ambience core may replace one exact mute.
         clip["mute"] = sorted(mutes)
     return restrictions
+
+
+def remaining_forward_overviews(segments, parent_overviews):
+    remaining = set()
+    for segment in segments:
+        if "reframe" not in segment or segment.get("editorial", {}).get("camera_override"):
+            continue
+        diagnostics = segment.get("framing_diagnostics", {})
+        clip = segment["clip"]
+        if diagnostics.get("reason") == "inventory insertion, forward overview":
+            remaining.add(clip)
+        elif clip in parent_overviews and diagnostics.get("layout", "overview") == "overview":
+            remaining.add(clip)
+    return sorted(remaining)
 
 
 def inventory_segment(entry, rows):
@@ -903,10 +993,8 @@ def revise_cut(args, dispatch, read, save, check_source, transcribe_words):
     save(output / "editorial.json", editorial)
     report["editorial_review"] = "editorial.json"
     report["editorial_summary"] = summary
-    report["default_forward_overviews"] = [clip for clip in review["default_forward_overviews"]
-                                            if clip in preview["clips"]]
-    report["default_forward_overviews"] = sorted(set(report["default_forward_overviews"]) |
-                                                {c for c in inserted if rows[c].get("projection_metadata")})
+    report["default_forward_overviews"] = remaining_forward_overviews(
+        preview["segments"], review["default_forward_overviews"])
     report["warnings"] = [item for item in review["warnings"] if item["clip"] in preview["clips"]]
     report["audio_withheld_in_preview"] = withheld_in_segments(
         restrictions, preview["segments"])
@@ -921,6 +1009,7 @@ def add_revise_cut_command(commands, dispatch, read, save, check_source, transcr
     context.add_argument("--include-request", action="store_true", help="Include the previous creator request and its recorded interpretation")
     context.add_argument("--include-film-hash", action="store_true", help="Hash the rendered movie for feedback on a screened copy")
     context.add_argument("--include-parent", action="store_true", help="Locate omitted shots and map retained shots to the preceding version")
+    context.add_argument("--include-parent-shots", action="store_true", help="Include the parent shot mapping without the workspace path or inventory IDs")
     context.add_argument("--include-effects", action="store_true", help="Include the ordered picture effects for each shot")
     context.add_argument("--include-camera", action="store_true", help="Include numeric virtual-camera settings")
     context.add_argument("--include-sound", action="store_true", help="Include shot and room-tone levels")
@@ -928,7 +1017,8 @@ def add_revise_cut_command(commands, dispatch, read, save, check_source, transcr
     context.add_argument("--include-sync", action="store_true", help="Include source times of matched actions")
     context.set_defaults(handler=lambda args: print(json.dumps(
         revision_context(args.base, args.include_camera, args.include_sound, args.include_sync, args.include_joins,
-                         args.include_parent, args.include_film_hash, args.include_request, args.include_effects), indent=2)))
+                         args.include_parent, args.include_film_hash, args.include_request, args.include_effects,
+                         args.include_parent_shots), indent=2)))
 
     parser = commands.add_parser("revise-cut", help="Render a new review version from requested edit changes")
     parser.add_argument("base", type=Path, help="Existing verified first-cut or revision workspace")

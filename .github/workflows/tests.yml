@@ -28,11 +28,17 @@ jobs:
           ffmpeg -version
           ffprobe -version
 
+      - name: Install NumPy for interview tracker tests
+        run: python3 -m pip install numpy
+
       - name: Run unit tests
         run: python3 -B -m unittest discover -s tests -v
 
       - name: Replay the two-editor park vlog
         run: python3 examples/parkvlog/replay.py "$RUNNER_TEMP/parkvlog"
+
+      - name: Replay the workbench gaze control
+        run: python3 examples/workbench/replay.py "$RUNNER_TEMP/workbench"
 
       - name: Exercise packaged MCP server over stdio
         run: |

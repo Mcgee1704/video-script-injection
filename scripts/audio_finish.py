@@ -23,6 +23,11 @@ TONE_CONTROLS = (
 )
 
 
+def source_clock_filter(rate):
+    """Align source audio to packet time, tolerating millisecond timestamp rounding."""
+    return f"aresample={rate}:async=1:min_hard_comp=0.002:first_pts=0"
+
+
 @dataclass(frozen=True)
 class Replacement:
     """Half-open destination and donor ranges in sample frames."""
@@ -179,7 +184,7 @@ def repair_track(source: Path, duration: float, replacements: list, output: Path
             "ffmpeg", "-v", "error", "-nostdin", "-xerror",
             "-protocol_whitelist", "file", "-i", str(source),
             "-map", "0:a:0", "-af",
-            f"aresample={SAMPLE_RATE}:async=1:first_pts=0,atrim=end_sample={frames}",
+            f"{source_clock_filter(SAMPLE_RATE)},atrim=end_sample={frames}",
             "-ac", str(CHANNELS), "-c:a", "pcm_s16le", "-f", "s16le", str(decoded),
         ]
         if storage:

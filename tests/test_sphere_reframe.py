@@ -67,6 +67,17 @@ class ValidationTests(unittest.TestCase):
             with self.subTest(times=times), self.assertRaises(ValueError):
                 compile_reframe(PROJECTION | {"keyframes": [{"time": time} for time in times]})
 
+    def test_shared_lens_adjustment_range_includes_both_views_and_inherited_keyframes(self):
+        views = [{"hfov": 60, "keyframes": [{"time": 1, "hfov": 8}]},
+                 {"hfov": 100, "keyframes": [{"time": .5, "pitch": 5}, {"time": 1, "hfov": 116}]}]
+        self.assertEqual(sphere_reframe.field_of_view_shift_range(views), [0, 4])
+        for camera in views:
+            sphere_reframe.shift_field_of_view(camera, 4)
+        with self.assertRaises(ValueError):
+            sphere_reframe.shift_field_of_view(views[0], -1)
+        with self.assertRaises(ValueError):
+            sphere_reframe.shift_field_of_view(views[1], 5)
+
     def test_bounds_active_motion_without_limiting_fixed_views_or_holds(self):
         with self.assertRaisesRegex(ValueError, "moving frames"):
             compile_reframe(PROJECTION | {"keyframes": [{"time": 100, "yaw": 90}]},
@@ -78,6 +89,18 @@ class ValidationTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg required")
 class RenderTests(unittest.TestCase):
+    def test_stacked_layout_preserves_camera_order_and_total_height(self):
+        layout = {"kind": "stacked", "views": [PROJECTION | {"yaw": 25}, PROJECTION | {"yaw": 180}]}
+        graph = sphere_reframe.compile_layout(layout, width=WIDTH, height=HEIGHT, fps=FPS, duration=1)
+        raw = subprocess.check_output(["ffmpeg", "-v", "error", "-filter_complex_threads", "1",
+                                       "-f", "lavfi", "-i", PANORAMA, "-filter_complex", graph,
+                                       "-pix_fmt", "rgb24", "-threads", "1", "-f", "rawvideo", "-"])
+        self.assertEqual(len(raw), FPS * FRAME_BYTES)
+        for frame in frames(raw):
+            red, green, blue = pixel(frame, y=13)
+            self.assertGreater(red, max(green, blue) + 100)
+            self.assertGreater(min(pixel(frame, y=40)), 220)
+
     def test_static_pose_looks_right_and_up(self):
         neutral = frames(render({}))[0]
         right = frames(render({"yaw": 40}))[0]

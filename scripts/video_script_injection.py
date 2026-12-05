@@ -11,14 +11,14 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from decimal import Decimal
 
 if __package__:
     from .audio_comparison import compare_audio_protection
     from .ambience_candidates import add_ambience_candidates_command
     from .auto_reframe import add_auto_reframe_command
-    from .audio_finish import SAMPLE_RATE, repair_track, tone_filters, validate_replacements
+    from .audio_finish import SAMPLE_RATE, repair_track, source_clock_filter, tone_filters, validate_replacements
     from .audio_transitions import join_audio, validate_audio_joins
     from .direction_audio_review import validate_direction_audio_review
     from .edit_timeline import build_edit_timeline
@@ -37,7 +37,7 @@ else:
     from audio_comparison import compare_audio_protection
     from ambience_candidates import add_ambience_candidates_command
     from auto_reframe import add_auto_reframe_command
-    from audio_finish import SAMPLE_RATE, repair_track, tone_filters, validate_replacements
+    from audio_finish import SAMPLE_RATE, repair_track, source_clock_filter, tone_filters, validate_replacements
     from audio_transitions import join_audio, validate_audio_joins
     from direction_audio_review import validate_direction_audio_review
     from edit_timeline import build_edit_timeline
@@ -358,7 +358,7 @@ def interval(bounds, duration):
 
 def segment_audio_filters(start, end, mutes, audio_effects):
     length = end - start
-    audio = ["aresample=48000", "aformat=channel_layouts=stereo", "apad"]
+    audio = [source_clock_filter(SAMPLE_RATE), "aformat=channel_layouts=stereo", "apad"]
     overlaps = [
         f"(gte(t,{max(first - start, 0):.6f})*lt(t,{min(last - start, length):.6f}))"
         for first, last in mutes if first < end and start < last
@@ -444,11 +444,12 @@ def render_segment(source, output, start, end, stream, has_audio, mutes, size, f
         seek_options.extend(["-ss", f"{picture_start:.6f}"])
     command = ["ffmpeg", "-v", "error", "-nostdin", *seek_options,
                "-protocol_whitelist", "file", "-i", str(source)]
+    audio_seek = audio_seek_start(start)
     separate_audio = repaired is not None or (
-        has_audio and not late_picture and (picture_start != start or "-noaccurate_seek" in seek_options)
+        has_audio and not late_picture and (picture_start != start or audio_seek != start or "-noaccurate_seek" in seek_options)
     )
     if separate_audio:
-        command += ["-ss", f"{start:.6f}", "-protocol_whitelist", "file", "-i", str(repaired or source)]
+        command += ["-ss", f"{audio_seek:.6f}", "-protocol_whitelist", "file", "-i", str(repaired or source)]
     elif not has_audio:
         command += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
     if isinstance(projection, str):
@@ -460,6 +461,8 @@ def render_segment(source, output, start, end, stream, has_audio, mutes, size, f
     audio_filter = segment_audio_filters(start, end, mutes, audio_effects)
     if late_picture and has_audio and not separate_audio:
         audio_filter = source_audio_trim(start) + audio_filter
+    elif separate_audio and audio_seek != start:
+        audio_filter = source_audio_trim(start - audio_seek) + audio_filter
     if frame_range:
         # Sound changes keep their sample-time boundaries even between picture frames.
         audio_filter += f",atrim=end_sample={round(end * SAMPLE_RATE) - round(start * SAMPLE_RATE)}"
@@ -500,9 +503,32 @@ def count_video_frames(path):
     return count
 
 
+def audio_seek_start(start):
+    # A millisecond container clock can round a seek between ticks. Select the
+    # remainder on the decoded sample clock after seeking a nearby whole second.
+    return start if abs(start * 1000 - round(start * 1000)) < 1e-7 else math.floor(start)
+
+
+def mask_before_resampling(source, rate, duration, mutes, output, storage):
+    # The resampling filter mixes neighbouring samples. Remove protected samples
+    # on the source clock before converting to the renderer's 48 kHz clock.
+    intervals = []
+    for start, end in mutes:
+        first = math.floor(Decimal(str(start)) * rate)
+        stop = math.ceil(Decimal(str(end)) * rate)
+        intervals.append(f"between(n,{first},{stop - 1})")
+    muted = "+".join(intervals)
+    filters = (f"{source_clock_filter(rate)},aformat=channel_layouts=stereo,"
+               f"aeval=exprs='if({muted},0,val(ch))':c=same,aresample={SAMPLE_RATE}")
+    storage.check(math.ceil(duration * SAMPLE_RATE) * 4 + 128)
+    storage.run(["ffmpeg", "-v", "error", "-nostdin", "-xerror", "-protocol_whitelist", "file",
+                 "-i", source, "-map", "0:a:0", "-af", filters, "-t", f"{duration:.9f}",
+                 "-c:a", "pcm_s16le", "-rf64", "auto", output])
+
+
 def source_audio_trim(start):
     # Restore the container clock before selecting samples from an unseeked input.
-    return f"aresample={SAMPLE_RATE}:first_pts=0,atrim=start_sample={round(start * SAMPLE_RATE)},asetpts=PTS-STARTPTS,"
+    return f"{source_clock_filter(SAMPLE_RATE)},atrim=start_sample={round(start * SAMPLE_RATE)},asetpts=PTS-STARTPTS,"
 
 
 def continuous_camera_audio(jobs, pieces, lengths, repaired, folder, storage, *, video_starts, align=False):
@@ -510,8 +536,8 @@ def continuous_camera_audio(jobs, pieces, lengths, repaired, folder, storage, *,
     groups = []
     for index, (clip_id, _, start, _, _, has_audio, _, _, sound, projection) in enumerate(jobs):
         contiguous = index > 0 and abs(jobs[index - 1][3] - start) < 1e-6
-        if (contiguous and has_audio and not sound and projection and clip_id not in repaired
-                and jobs[index - 1][0] == clip_id and not jobs[index - 1][8]
+        if (contiguous and has_audio and projection and clip_id not in repaired
+                and jobs[index - 1][0] == clip_id and jobs[index - 1][8] == sound
                 and jobs[index - 1][9]):
             groups[-1].append(index)
         else:
@@ -526,14 +552,15 @@ def continuous_camera_audio(jobs, pieces, lengths, repaired, folder, storage, *,
         if first == last:
             audio_sources.append(pieces[first])
         else:
-            clip_id, source, start, _, _, _, mutes, _, _, _ = jobs[first]
+            clip_id, source, start, _, _, _, mutes, _, sound, _ = jobs[first]
             end = jobs[last][3]
             audio = folder / f"camera-audio-{first}.wav"
             late_picture = video_starts[clip_id] is not None and start < video_starts[clip_id]
-            seek = [] if late_picture else ["-ss", f"{start:.6f}"]
-            audio_filter = segment_audio_filters(start, end, mutes, [])
-            if late_picture:
-                audio_filter = source_audio_trim(start) + audio_filter
+            audio_seek = 0 if late_picture else audio_seek_start(start)
+            seek = [] if late_picture else ["-ss", f"{audio_seek:.6f}"]
+            audio_filter = segment_audio_filters(start, end, mutes, sound)
+            if start != audio_seek or late_picture:
+                audio_filter = source_audio_trim(start - audio_seek) + audio_filter
             storage.run([
                 "ffmpeg", "-v", "error", "-nostdin", *seek,
                 "-protocol_whitelist", "file", "-i", str(source), "-map", "0:a:0",
@@ -574,6 +601,7 @@ def render(args):
     clips = {}
     checked_sources = {}
     video_starts = {}
+    native_masks = {}
     jobs = []
     joins = plan.get("audio_joins", [])
     picture_joins = plan.get("picture_joins", [])
@@ -595,6 +623,10 @@ def render(args):
             repairs = validate_replacements(duration, ambience) if ambience != [] else ()
             if repairs and not audio:
                 raise ValueError("An ambience repair needs a source audio track.")
+            if audio and mutes:
+                rate = int(audio_tracks[0]["sample_rate"])
+                if rate != SAMPLE_RATE:
+                    native_masks[clip_id] = rate, mutes
             if repairs:
                 mutes = remaining_mutes(mutes, repairs)
             clips[clip_id] = source, duration, stream, audio, mutes, ambience
@@ -631,6 +663,11 @@ def render(args):
         repaired = {}
         for index, (clip_id, clip) in enumerate(clips.items()):
             source, duration, _, _, _, ambience = clip
+            if clip_id in native_masks:
+                rate, masks = native_masks[clip_id]
+                masked = folder / f"protected-{index}.wav"
+                mask_before_resampling(source, rate, duration, masks, masked, storage)
+                source = repaired[clip_id] = masked
             if ambience:
                 target = folder / f"ambience-{index}.wav"
                 repair_track(source, duration, ambience, target, storage=storage)
@@ -710,6 +747,64 @@ def render(args):
         print(timeline)
 
 
+def restore_sources(args):
+    """Rebuild the original relative layout from authorized, content-matched files."""
+    rows = read_json(args.inventory)["sources"]
+    expected = {}
+    for row in rows:
+        name = row["file"]
+        path = Path(name)
+        if (not path.parts or path.is_absolute() or PureWindowsPath(name).drive
+                or '\\' in name or ".." in path.parts or path in expected):
+            raise ValueError("Invalid or duplicate relative source path")
+        size, digest = row.get("size_bytes"), row.get("sha256", "")
+        if type(size) is not int or size < 0 or not re.fullmatch(r"[a-f0-9]{64}", digest):
+            raise ValueError("Every inventory entry needs a size and SHA-256")
+        expected[path] = (size, digest)
+    if not expected or not args.candidates.is_dir():
+        raise ValueError("Supply a populated inventory and a candidate directory")
+    wanted = set(expected.values())
+    sizes = {size for size, _ in wanted}
+    matches = {}
+    for candidate in args.candidates.rglob("*"):
+        if candidate.is_symlink() or not candidate.is_file():
+            continue
+        size = candidate.stat().st_size
+        if size in sizes:
+            key = (size, file_sha256(candidate))
+            if key in wanted:
+                matches[key] = candidate
+                if len(matches) == len(wanted):
+                    break
+    if matches.keys() != wanted:
+        raise ValueError("Some original media are missing or have different contents")
+    storage = RenderStorage(args.output.parent, args.reserve_mib)
+    storage.check(sum(size for size, _ in expected.values()))
+    args.output.mkdir()
+    try:
+        for path, key in expected.items():
+            size, digest = key
+            storage.check(size)
+            target = args.output / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with matches[key].open("rb") as source, target.open("xb") as destination:
+                remaining = size
+                while remaining:
+                    chunk = source.read(min(remaining, 1024 * 1024))
+                    if not chunk:
+                        break
+                    destination.write(chunk)
+                    remaining -= len(chunk)
+                if remaining or source.read(1):
+                    raise ValueError("Source size changed during transfer")
+            if file_sha256(target) != digest:
+                raise ValueError("Source contents changed during transfer")
+    except BaseException:
+        shutil.rmtree(args.output)
+        raise
+    print(args.output)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(required=True, dest="command")
@@ -726,6 +821,13 @@ def main():
 
     def dispatch(*arguments):
         execute(parser.parse_args([str(value) for value in arguments]))
+
+    restore = commands.add_parser("restore-sources", help="Restore inventoried filenames from matching media")
+    restore.add_argument("inventory", type=Path)
+    restore.add_argument("candidates", type=Path, help="Authorized folder to search recursively")
+    restore.add_argument("--output", type=Path, required=True, help="New folder at the original relative location")
+    restore.add_argument("--reserve-mib", type=int, default=DEFAULT_RESERVE_MIB)
+    restore.set_defaults(handler=restore_sources)
 
     compare = commands.add_parser("compare-audio-protection", help="Compare withheld source audio across rendered versions")
     compare.add_argument("reference", type=Path)

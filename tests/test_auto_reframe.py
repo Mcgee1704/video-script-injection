@@ -10,7 +10,7 @@ import sys
 import tempfile
 import unittest
 
-from scripts.auto_reframe import align_windows, camera_angles, direction, gaze_evidence, gaze_fit, interview_pair_window, normalize_model_window, observed_targets, plan_segments, tile_box_target, tile_ray, window_observation
+from scripts.auto_reframe import align_windows, camera_angles, direction, fit_recorded_interview, gaze_evidence, gaze_fit, interview_pair_window, normalize_model_window, observed_targets, plan_segments, sampled_border, tile_box_target, tile_ray, window_observation
 
 
 def target(ident, kind="object", **updates):
@@ -101,6 +101,63 @@ class ChoiceTests(unittest.TestCase):
         self.assertAlmostEqual(actual_heading, heading - 45)
         self.assertAlmostEqual(actual_pitch, pitch)
         self.assertAlmostEqual(target["span"], original["span"])
+
+    def test_interview_crop_requires_persistent_border_and_clear_fitted_view(self):
+        people = [{"id": ident, "kind": "person", "tile": 0, "bbox": bounds, "visibility": 1}
+                  for ident, bounds in [("left", [.312, .374, .474, .57]),
+                                        ("right", [.524, .382, .69, .562])]]
+        row = window(0, people, interview=True)
+        for samples, accepted in [([True, True, False, False], True), ([False], False),
+                                  ([True, False], False), ([True, True, None, False], False),
+                                  ([True, True, False, True], False)]:
+            with self.subTest(samples=samples), patch("scripts.auto_reframe.sampled_border", side_effect=samples):
+                camera = fit_recorded_interview("clip.mp4", 0, row, 16 / 9, 24)
+                if accepted:
+                    self.assertAlmostEqual(camera["hfov"], 61.63, places=1)
+                else:
+                    self.assertIsNone(camera)
+
+    def test_portrait_stacks_only_when_both_individual_crops_clear_both_samples(self):
+        people = [{"id": name, "kind": "person", "tile": 0, "bbox": box, "visibility": 1}
+                  for name, box in [("A", [.312, .374, .474, .57]), ("B", [.524, .382, .69, .562])]]
+        row = window(0, people, interview=True)
+        for last in (False, True, None):
+            with self.subTest(last=last), patch("scripts.auto_reframe.sampled_border",
+                                               side_effect=[True] * 4 + [False] * 3 + [last]):
+                result = fit_recorded_interview("clip.mp4", 0, row, 9/16, 24, (360, 640))
+                if last is False:
+                    normalized = {**row, "targets": [tile_box_target(p) for p in people],
+                                  "_recorded_interview": result}
+                    shot, = plan([normalized], (360, 640))
+                    self.assertEqual(shot["spherical_layout"]["kind"], "stacked")
+                    self.assertLess(shot["framing_diagnostics"]["views"][0]["vfov"], 40)
+                    self.assertEqual(shot["spherical_layout"]["views"],
+                                     [result["panes"]["A"], result["panes"]["B"]])
+                else:
+                    self.assertIsNone(result)
+
+    def test_interview_probe_checks_each_picture_edge(self):
+        camera = {"yaw": 0, "pitch": 0, "hfov": 85}
+        for edge in ("left", "right", "top", "bottom", "clear"):
+            frame = bytes(0 if ((edge == "left" and x < 3) or (edge == "right" and x >= 125)
+                                or (edge == "top" and y < 3) or (edge == "bottom" and y >= 69))
+                          else 160 for y in range(72) for x in range(128))
+            with self.subTest(edge=edge), patch("scripts.auto_reframe.subprocess.run",
+                                               return_value=SimpleNamespace(returncode=0, stdout=frame)):
+                self.assertEqual(sampled_border("clip.mp4", 0, .25, camera, 9/16), edge != "clear")
+
+    def test_portrait_interview_fits_tall_boxes_when_bounding_cones_would_split(self):
+        people = [{"id": ident, "kind": "person", "tile": 0, "bbox": [x, .236, x + .085, .711],
+                   "visibility": 1} for ident, x in [("left", .336), ("right", .579)]]
+        row = window(0, people, interview=True)
+        with patch("scripts.auto_reframe.sampled_border", side_effect=[False, False]):
+            fitted = fit_recorded_interview("clip.mp4", 0, row, 9/16, 24)
+        normalized = {**row, "targets": [tile_box_target(p) for p in people]}
+        original, = decisions(plan([normalized], (360, 640)))
+        result, = decisions(plan([{**normalized, "_recorded_interview": fitted}], (360, 640)))
+        self.assertEqual(original["target_regions"], ["left"])
+        self.assertEqual(result["target_regions"], ["left", "right"])
+        self.assertAlmostEqual(result["views"][0]["hfov"], 56, delta=.2)
 
     def test_tile_box_converts_to_angular_coverage(self):
         item = {"id": "person", "kind": "person", "tile": 3, "visibility": 1}
@@ -224,6 +281,37 @@ class ChoiceTests(unittest.TestCase):
             else:
                 self.assertEqual(len(film), 1)
 
+    def test_single_contact_onset_uses_elapsed_time_across_observation_rates(self):
+        site = target("seated-bit", contact=1)
+        for step in (48, 36, 24, 16, 7, 1):
+            rows = [{**window(frame / 24, [TABLE, site]), "end": min(frame + step, 72) / 24}
+                    for frame in range(0, 72, step)]
+            for hold, expected_frame in ((1.5, 36), (.1, 25)):
+                with self.subTest(step=step, hold=hold):
+                    film = plan_segments(rows, hold=hold, margin=.12, size=(480, 480), fps=24)
+                    first = next(s for s in film if s["framing_diagnostics"]["layout"] == "detail")
+                    self.assertEqual(round(first["start"] * 24), expected_frame)
+
+    def test_competing_contacts_wait_for_a_stable_lead_at_any_observation_rate(self):
+        left = target("left", x=.4, contact=1)
+        for step in (48, 24, 12, 6, 1):
+            rows = []
+            for begin, end, contact in ((0, 48, 1), (48, 144, 0)):
+                right = target("right", x=.6, contact=contact)
+                for frame in range(begin, end, step):
+                    rows.append({**window(frame / 24, [TABLE, left, right]),
+                                 "end": min(frame + step, end) / 24})
+            with self.subTest(step=step):
+                film = plan_segments(rows, hold=1.5, margin=.12, size=(480, 270), fps=24)
+                details = [s for s in film if s["framing_diagnostics"]["layout"] == "detail"]
+                tied = film[0]["framing_diagnostics"]["worksite_evidence"]["competition"]
+                self.assertEqual(tied, {"source_end_seconds": step / 24, "score_lead": 0, "required_lead": .12})
+                resolved = details[0]["framing_diagnostics"]["worksite_evidence"]["competition"]
+                self.assertGreaterEqual(resolved["score_lead"], resolved["required_lead"])
+                # The .12 lead is reached .187 seconds after the tie ends.
+                self.assertEqual(details[0]["start"], 89 / 24)
+                self.assertTrue(all(s["framing_diagnostics"]["target_regions"] == ["left"] for s in details))
+
     def test_hands_only_contact_requires_clear_persistent_and_unambiguous_evidence(self):
         site = target("bit", contact=.96, visibility=.96)
         for candidates, expected in (([site], "detail"), ([{**site, "contact": .75}], "overview"),
@@ -233,9 +321,30 @@ class ChoiceTests(unittest.TestCase):
                 chosen = decisions(plan([window(i, [TABLE, *candidates]) for i in range(4)]))
                 self.assertEqual(chosen[0]["layout"], "overview")
                 self.assertEqual(chosen[-1]["layout"], expected)
+                evidence = chosen[-1]["worksite_evidence"]
+                self.assertIn(evidence["target"], [t["id"] for t in candidates])
+                self.assertEqual(evidence["contact"], candidates[0]["contact"])
+                self.assertNotIn("gaze_fit_bounds", evidence)
+                self.assertNotIn("gaze_fit", evidence)
         away = {"head": [1, 0, 0]}
         chosen = decisions(plan([window(i, [TABLE, site], gaze=away) for i in range(4)]))
         self.assertEqual(chosen[-1]["layout"], "overview")
+
+    def test_brief_contrary_gaze_holds_detail_without_renewing_contact_support(self):
+        site = target("screw", contact=1, tool_motion=1, depth=[1, 1.5])
+        def observed(start, end, head):
+            return {**window(start, [TABLE, site], gaze={"head": head}), "end": end}
+        working, away = [0, 0, 1], [1, 0, 0]
+        initial = [observed(i, i + 1, working) for i in range(3)]
+        sustained = plan(initial + [observed(3, 5, away)])
+        self.assertEqual(sustained[-2]["framing_diagnostics"]["layout"], "detail")
+        self.assertAlmostEqual(sustained[-2]["end"], 3.9)
+        self.assertEqual(sustained[-1]["framing_diagnostics"]["layout"], "overview")
+        trace = sustained[-1]["framing_diagnostics"]["worksite_evidence"]
+        self.assertEqual(trace["target"], "screw")
+        self.assertLess(trace["gaze_fit_bounds"][1], .012)
+        recovered = plan(initial + [observed(3, 3.5, away), observed(3.5, 4, working)])
+        self.assertTrue(all(s["framing_diagnostics"]["layout"] == "detail" for s in recovered if s["start"] >= 3))
 
     def test_same_worksite_resumes_during_hold_before_prolonged_occlusion(self):
         rows = [window(0, [TABLE, SCREW]), window(1, [TABLE, SCREW]),
@@ -278,6 +387,18 @@ class ChoiceTests(unittest.TestCase):
         entries = decisions(plan_segments(rows, hold=1.5, margin=.12, sigma=12,
                                           size=(1920, 1080)))
         self.assertEqual(entries[-1]["layout"], "detail")
+
+    def test_confirmation_starts_when_near_depth_becomes_reliable(self):
+        gaze = {"origin": [1, 0, 0], "head": [-1, 0, .5]}
+        for uncertain_windows in (1, 3):
+            with self.subTest(uncertain_windows=uncertain_windows):
+                rows = []
+                for i in range(uncertain_windows + 3):
+                    depth = [.5, 1.5] if i < uncertain_windows else [.5, .55]
+                    rows.append(window(i, [TABLE, {**SCREW, "y": .5, "depth": depth}], gaze=gaze))
+                shots = plan_segments(rows, hold=1.5, margin=.12, sigma=12, size=(640, 360), fps=24)
+                detail = next(s for s in shots if s["framing_diagnostics"]["layout"] == "detail")
+                self.assertEqual(detail["start"], uncertain_windows + 1.5)
 
     def test_height_and_forward_motion_respect_camera_rotation_and_restore_base_view(self):
         workspace = {**TABLE, "span": 26}
@@ -328,6 +449,44 @@ class ChoiceTests(unittest.TestCase):
         shared = decisions(plan([window(0, [HOST, nearby], speaker="host", interview=True)]))
         self.assertEqual(shared[0]["layout"], "overview")
 
+    def test_shared_interview_view_fits_vertical_extent_for_delivery_aspect(self):
+        tile_scale = math.tan(math.radians(55))
+        shift = math.tan(math.radians(23)) / (2 * tile_scale)
+        high = target("high", "person", y=.5 - shift, span=18)
+        low = target("low", "person", y=.5 + shift, span=18)
+        rows = [window(0, [high, low], interview=True)]
+        shared, = decisions(plan(rows, (480, 270)))
+        self.assertEqual(shared["layout"], "overview")
+        self.assertGreaterEqual(shared["views"][0]["vfov"], 64)
+        cinema, = decisions(plan(rows, (960, 270)))
+        self.assertEqual(cinema["layout"], "split")
+        horizontal = [window(0, [dict(high, x=.5-shift, y=.5), dict(low, x=.5+shift, y=.5)], interview=True)]
+        self.assertEqual(decisions(plan(horizontal, (480, 270)))[0]["views"][0]["hfov"], 85)
+
+    def test_interview_keeps_the_visible_speaker_when_listener_is_lost(self):
+        host = target("host", "person", tile=1, mouth=.9)
+        guest = target("guest", "person", tile=3, mouth=.9)
+        rows = [window(0, [host, guest], interview=True, speaker="host"),
+                window(1, [host], speaker="host"),
+                window(2, [host], interview=True, overlap=True, speaker="host"),
+                {**window(3, [host], interview=True, speaker="host"), "end": 5}]
+        shots = plan_segments(rows, hold=1.5, margin=.12, size=(480, 270), fps=24)
+        self.assertEqual([(round(24*s["start"]), s["framing_diagnostics"]["layout"]) for s in shots],
+                         [(0, "split"), (22, "detail"), (24, "detail"), (48, "overview"),
+                          (72, "overview"), (94, "detail")])
+        for shot in shots[1:]:
+            self.assertEqual(shot["framing_diagnostics"]["target_regions"], ["host"])
+            self.assertAlmostEqual(shot["reframe"]["yaw"], 90)
+
+    def test_listener_entering_frame_does_not_restart_a_confirmed_speaker(self):
+        host = target("host", "person", tile=1, mouth=.9)
+        guest = target("guest", "person", tile=3)
+        rows = [window(0, [host], interview=True, speaker="host"), window(1, [host], speaker="host"),
+                window(2, [guest, host], speaker="host")]
+        film = plan(rows)
+        self.assertEqual([(s["start"], s["framing_diagnostics"]["layout"]) for s in film],
+                         [(0, "overview"), (.9, "detail"), (1, "detail"), (2, "detail")])
+
     def test_interview_switch_uses_continuous_visible_speech_within_long_windows(self):
         guest = target("guest", "person", tile=1, mouth=1)
         turns = [(0, 3, "host", {}), (3, 3.25, "guest", {"backchannel": True}),
@@ -340,6 +499,33 @@ class ChoiceTests(unittest.TestCase):
                                            (78, ["host"]), (96, ["host", "guest"]),
                                            (108, ["host", "guest"]), (130, ["guest"])])
 
+    def test_gesture_confirmation_uses_the_first_eligible_output_frame(self):
+        for gesture in ("point", "present"):
+            for parts in ((0, 3), (0, 1, 2, 3), (0, .5, 1.5, 3)):
+                with self.subTest(gesture=gesture, parts=parts):
+                    item = target("sample", tile=1, **{gesture: 1})
+                    rows = [{**window(start, [TABLE, item]), "end": end}
+                            for start, end in zip(parts, parts[1:])]
+                    segments = plan_segments(rows, hold=1.51, margin=.12, size=(480, 270), fps=24)
+                    first = next(s for s in segments if s["framing_diagnostics"]["layout"] == "detail")
+                    self.assertEqual(first["start"], 37 / 24)
+                    self.assertEqual(first["framing_diagnostics"]["target_regions"], ["sample"])
+
+    def test_gesture_evidence_follows_framed_object_and_expires_when_hidden(self):
+        screw = target("screw", contact=1, tool_motion=1)
+        for gesture in ("point", "present"):
+            with self.subTest(gesture=gesture):
+                guide = target("guide", tile=1, **{gesture: 1})
+                rows = [window(i, [screw, guide], gaze={"head": [0, 0, 1]}) for i in range(3)]
+                rows.append(window(3, [screw], gaze={"head": [0, 0, 1]}))
+                selected, hidden = decisions(plan(rows))[-2:]
+                self.assertEqual(selected["target_regions"], ["guide"])
+                evidence = selected["worksite_evidence"]
+                self.assertEqual((evidence["target"], evidence["contact"], evidence[gesture]), ("guide", 0, 1))
+                self.assertLess(evidence["gaze_fit_bounds"][1], .01)
+                self.assertEqual(hidden["target_regions"], ["guide"])
+                self.assertNotIn("worksite_evidence", hidden)
+
     def test_two_held_points_compare_and_weak_gesture_does_not_switch(self):
         one, two = target("one", point=.95), target("two", tile=1, point=.95)
         neither = [target("one"), target("two", tile=1)]
@@ -347,15 +533,29 @@ class ChoiceTests(unittest.TestCase):
                 window(2, [target("one", point=.84), target("two", tile=1, point=.80)]),
                 window(3, [neither[0], two]), window(4, [neither[0], two]),
                 *[window(i, neither, compare=True) for i in range(5, 9)]]
-        entries = decisions(plan(rows))
+        entries = {s["start"]: s["framing_diagnostics"] for s in plan(rows)}
         self.assertEqual(entries[2]["target_regions"], ["one"])
-        self.assertEqual(entries[4]["target_regions"], ["two"])
+        self.assertEqual(entries[4]["target_regions"], ["one"])
+        self.assertEqual(entries[4.5]["target_regions"], ["two"])
         self.assertEqual(entries[5]["target_regions"], ["one", "two"])
-        portrait = decisions(plan(rows, (1080, 1920)))
+        portrait = {s["start"]: s["framing_diagnostics"] for s in plan(rows, (1080, 1920))}
         self.assertEqual(portrait[5]["target_regions"], ["one"])
         self.assertEqual(portrait[7]["target_regions"], ["two"])
         rows[5]["compare"] = False
-        self.assertEqual(decisions(plan(rows))[5]["target_regions"], ["two"])
+        self.assertEqual(next(s for s in plan(rows) if s["start"] == 5)["framing_diagnostics"]["target_regions"], ["two"])
+
+    def test_portrait_comparison_switches_within_one_long_observation(self):
+        one, two = target("one"), target("two", tile=1)
+        initial = {**window(0, [{**one, "point": 1}, two]), "end": 2}
+        for parts in ((2, 6), (2, 3.5, 4, 4.5, 5, 6)):
+            rows = [initial] + [{**window(a, [one, {**two, "point": 1}], compare=True), "end": b}
+                                for a, b in zip(parts, parts[1:])]
+            shots = plan_segments(rows, hold=1.51, margin=.12, size=(270, 480), fps=24)
+            comparisons = [s for s in shots if s["framing_diagnostics"]["reason"] == "sequential comparison"]
+            first, second = [next(s for s in comparisons if s["framing_diagnostics"]["target_regions"] == [name])
+                             for name in ("one", "two")]
+            self.assertEqual(first["start"], 85 / 24)
+            self.assertEqual(second["start"], 121 / 24)
 
     def test_presentation_requires_hold_and_label_requires_a_sharp_source(self):
         ordinary = target("ordinary", present=.95)
@@ -368,9 +568,9 @@ class ChoiceTests(unittest.TestCase):
                 window(8, [TABLE, {**label, "sharp": .2}], inset_corner="top-left")]
         entries = {segment["start"]: segment["framing_diagnostics"] for segment in plan(rows)}
         self.assertEqual(entries[0]["layout"], "overview")
-        self.assertEqual(entries[2]["target_regions"], ["part"])
+        self.assertEqual(entries[2.5]["target_regions"], ["part"])
         self.assertEqual(entries[5]["layout"], "overview")
-        self.assertEqual(entries[7]["layout"], "inset")
+        self.assertEqual(entries[7.5]["layout"], "inset")
         self.assertEqual(entries[8]["layout"], "overview")
 
 
@@ -421,13 +621,13 @@ class CommandTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as work:
             folder = Path(work)
             source, evidence, output, edit = [folder / name for name in
-                                             ("source.mp4", "evidence.json", "render.mp4", "edit.json")]
+                                             ("source.mkv", "evidence.json", "render.mp4", "edit.json")]
             panorama = ("color=gray:s=360x180:r=30:d=4,"
                         "drawbox=x=145:y=55:w=68:h=68:color=red:t=fill,"
                         "drawbox=x=245:y=55:w=48:h=68:color=blue:t=fill")
             subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", panorama,
-                            "-f", "lavfi", "-i", "sine=frequency=437:duration=4",
-                            "-c:v", "libx264", "-c:a", "aac", str(source)], check=True)
+                            "-f", "lavfi", "-i", "sine=frequency=437:sample_rate=48000:duration=4",
+                            "-c:v", "libx264", "-c:a", "pcm_s16le", str(source)], check=True)
             blue = target("detail", "label", tile=1, span=5, point=.95, sharp=.95)
             one = target("left", "person")
             two = target("right", "person", tile=1)
@@ -441,7 +641,8 @@ class CommandTests(unittest.TestCase):
                             "--output", str(edit)], check=True, capture_output=True)
             rendered = json.loads(edit.read_text())
             self.assertEqual(rendered["segments"][0]["spherical_layout"]["kind"], "split")
-            self.assertEqual(rendered["segments"][2]["spherical_layout"]["kind"], "inset")
+            inset = next(s for s in rendered["segments"] if s.get("spherical_layout", {}).get("kind") == "inset")
+            self.assertEqual(inset["start"], 2.5)
             subprocess.run([*cli, "render", str(edit), "--output", str(output)],
                            check=True, capture_output=True)
 
@@ -454,7 +655,8 @@ class CommandTests(unittest.TestCase):
 
             self.assertGreater(pixel(.3, 80, 90)[0], 200)
             self.assertGreater(pixel(.3, 240, 90)[2], 200)
-            self.assertGreater(pixel(2.4, 55, 40)[2], 200)
+            self.assertLess(pixel(2.4, 55, 40)[2], 200)
+            self.assertGreater(pixel(2.6, 55, 40)[2], 200)
             self.assertGreater(pixel(2.4, 160, 90)[0], 200)
             info = json.loads(subprocess.check_output(
                 ["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(output)]))
@@ -470,6 +672,34 @@ class CommandTests(unittest.TestCase):
                     "-ar", "48000", "-f", "s16le", "-",
                 ]))
 
+            # A frame-aligned camera cut can still fall between container timestamp ticks.
+            opening = rendered["segments"][0]
+            rendered["segments"][:1] = [{**opening, "end": 7 / 30}, {**opening, "start": 7 / 30}]
+            for segment in rendered["segments"]:
+                segment["audio"] = {"gain_db": -3}
+            edit.write_text(json.dumps(rendered))
+            quiet = folder / "quiet.mp4"
+            subprocess.run([*cli, "render", str(edit), "--output", str(quiet)],
+                           check=True, capture_output=True)
+            quieter = waveform(quiet)
+            # Changing just one view must keep the same source samples at its cut.
+            for segment in rendered["segments"]:
+                del segment["audio"]
+            rendered["segments"][1]["audio"] = {"gain_db": -3}
+            edit.write_text(json.dumps(rendered))
+            selective = folder / "selective.mp4"
+            subprocess.run([*cli, "render", str(edit), "--output", str(selective)],
+                           check=True, capture_output=True)
+            selected = waveform(selective)
+            for time, gain in ((.1, 0), (.3, -3)):
+                begin = round(time * 48000)
+                observed = selected[begin:begin + 2400]
+                reference = waveform(output)[begin:begin + 2400]
+                dot = sum(a * b for a, b in zip(observed, reference))
+                ref_energy = sum(a * a for a in reference)
+                energy = sum(a * a for a in observed)
+                self.assertGreater(dot / math.sqrt(ref_energy * energy), .99)
+                self.assertAlmostEqual(10 * math.log10(energy / ref_energy), gain, delta=.15)
             original, result = waveform(source), waveform(output)
             for second in (1, 2, 3):
                 center = second * 48000
@@ -478,3 +708,9 @@ class CommandTests(unittest.TestCase):
                 dot = sum(a * b for a, b in zip(expected, actual))
                 norm = math.sqrt(sum(x * x for x in expected) * sum(y * y for y in actual))
                 self.assertGreater(dot / norm, .99, f"Original audio shifted at {second}s")
+                reduced = quieter[start:stop]
+                energy = sum(x * x for x in actual)
+                reduced_energy = sum(x * x for x in reduced)
+                self.assertAlmostEqual(10 * math.log10(reduced_energy / energy), -3, delta=.15)
+                similarity = sum(a * b for a, b in zip(actual, reduced)) / math.sqrt(energy * reduced_energy)
+                self.assertGreater(similarity, .99, f"Gain adjustment shifted audio at {second}s")

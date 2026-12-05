@@ -58,9 +58,47 @@ class AgentPlanTests(unittest.TestCase):
                 {"from": 1, "source": 0, "source_seconds": [0, 1], "film_seconds": [1, 2]}])
             self.assertEqual(context["parent"]["fingerprints_checked"], ["parent_timeline_sha256"])
             self.assertNotIn("private clip ID", json.dumps(context))
+            portable = revision_context(child, include_parent_shots=True)
+            self.assertEqual(portable["parent"], {k: v for k, v in context["parent"].items() if k != "base"})
+            self.assertEqual(portable["segments"], context["segments"])
+            self.assertNotIn(directory, json.dumps(portable))
+            changes["segments"][0] = {"inventory_clip": "private clip ID", "start": 1, "end": 2}
+            (child / "changes.json").write_text(json.dumps(changes))
+            inserted = revision_context(child, include_parent=True, include_parent_shots=True)
+            self.assertIsNone(inserted["segments"][0]["parent_segment"])
+            self.assertNotIn("private clip ID", json.dumps(inserted))
+            self.assertNotIn(directory, json.dumps(inserted))
             workspace(parent, [[0, 1], [0, 1], [2, 3]])
             with self.assertRaisesRegex(ValueError, "recorded parent has changed"):
                 revision_context(child, include_parent=True)
+
+    def test_parent_camera_decision_requires_matching_plan_and_filters_private_fields(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent, child = (Path(directory) / name for name in ("before", "after"))
+            for base in (parent, child):
+                base.mkdir()
+                review = {"status": "preview_ready", "timeline": "timeline.json"}
+                if base == child:
+                    review["parent"] = "../before"
+                (base / "review.json").write_text(json.dumps(review))
+                shot = {"clip": "private source", "source_range": [0, 1], "start_seconds": 0, "end_seconds": 1}
+                (base / "timeline.json").write_text(json.dumps({"segments": [shot]}))
+                shot.update(framing_diagnostics={"reason": "requested field-of-view adjustment",
+                                                 "hfov_delta": -20, "note": "private comment"})
+                (base / "preview-plan.json").write_text(json.dumps({"segments": [shot]}))
+            changes = {"segments": [{"from": 0}]}
+            def handoff():
+                (child / "changes.json").write_text(json.dumps(changes))
+                return revision_context(child, include_camera=True, include_parent_shots=True)
+            self.assertNotIn("parent_camera_decision", handoff()["segments"][0])
+            changes["parent_preview_sha256"] = revision_context(parent)["parent_preview_sha256"]
+            result = handoff()
+            self.assertEqual(result["segments"][0]["parent_camera_decision"],
+                             {"reason": "requested field-of-view adjustment", "hfov_delta": -20})
+            self.assertNotIn("private", json.dumps(result))
+            (parent / "preview-plan.json").write_text("{}")
+            with self.assertRaisesRegex(ValueError, "recorded parent has changed"):
+                handoff()
 
     def test_transition_handoff_returns_only_validated_join_fields_and_measured_frames(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -175,6 +213,22 @@ class AgentPlanTests(unittest.TestCase):
         ]}
         with self.assertRaisesRegex(ValueError, "from the footage inventory"):
             apply_agent_plan({"clips": {}, "segments": []}, {}, plan, 24)
+
+    def test_authored_stacked_first_cut_replaces_source_camera_across_windows(self):
+        clip = {"file": "pair.mp4"}
+        segments = [{"clip": "a", "start": i, "end": i+1, "reframe": {"yaw": 0}} for i in (0, 1)]
+        edit = {"clips": {"a": clip}, "segments": segments}
+        layout = {"kind": "stacked", "views": [{"yaw": 10}, {"yaw": -16}]}
+        choice = {"file": "pair.mp4", "start": .5, "end": 2, "reason": "Open on the question",
+                  "spherical_layout": layout}
+        plan = {"version": 1, "summary": "Question", "choices": [choice]}
+        result, _ = apply_agent_plan(edit, {"a": clip}, plan, 24)
+        for shot in result["segments"]:
+            self.assertNotIn("reframe", shot)
+            self.assertEqual([v["yaw"] for v in shot["spherical_layout"]["views"]], [10, -16])
+            self.assertTrue(shot["editorial"]["camera_override"])
+        with self.assertRaisesRegex(ValueError, "two camera layouts"):
+            apply_agent_plan(edit, {"a": clip}, {**plan, "choices": [{**choice, "reframe": {}}]}, 24)
 
     def test_does_not_trim_an_animated_view_without_explicit_replacement(self):
         clip = {"file": "panorama.mp4"}

@@ -17,7 +17,7 @@ RUNTIME = (
     "direction_mcp", "dialogue_edges", "direction_audio_review", "edit_timeline", "editorial_cut", "export_quality", "first_cut",
     "folder_draft", "local_model_review", "picture_transitions", "render_storage", "review_context",
     "revise_cut", "source_evidence", "sphere_reframe", "video_script_injection",
-    "visual_effects", "visual_masks",
+    "track_interview", "visual_effects", "visual_masks",
 )
 
 
