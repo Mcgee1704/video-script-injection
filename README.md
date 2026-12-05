@@ -9,7 +9,7 @@
 
 *AI-assisted video editing guided by spoken direction and camera movement during filming.*
 
-Concept by Randolf ([Mcgee1704](https://github.com/Mcgee1704)).
+Concept by [Mcgee1704](https://github.com/Mcgee1704).
 
 Before or during a take, you can say what you want the audience to see or hear and how a moment should feel. An editing agent uses your words and camera work to make a complete cut from phone, conventional camera or 360° footage. You can develop the cut and visual style with the assistant by describing revisions in everyday language.
 
@@ -70,7 +70,7 @@ Customise the workflow with the creator profile and share improvements through G
 
 ## Inspiration
 
-Randolf developed the concept independently before looking for related work.
+The author developed the concept independently before looking for related work.
 
 - Spoken markers in footage can identify edit boundaries. [Eddie Smart Video Editor](https://github.com/ZoeDekraker/eddie-smart-video-editor#introduction)
 - Editing can be divided into reusable stages and personalized styles. [FireRed OpenStoryline](https://github.com/FireRedTeam/FireRed-OpenStoryline)

@@ -82,6 +82,17 @@ async def check():
             shot, = json.loads(result.content[0].text)["segments"]
             assert "camera" not in shot
             assert shot["sound"] == {"gain_db": 0, "room_tone": [{"source_seconds": [1, 2], "donor_gain_db": -6}]}
+            (parent / "review.json").write_text(json.dumps({
+                "status": "preview_ready", "timeline": "timeline.json", "audio_withheld_in_preview": {
+                    "private filename": [{"start": .5, "end": 1.5, "reason": "speech_not_reviewed"},
+                                         {"start": 3, "end": 5, "reason": "private filename"},
+                                         {"start": 7, "end": 8, "reason": "direction_cue"}]}}))
+            result = await client.call_tool("get_revision_context", {"base": str(parent), "include_sound": True})
+            assert not result.isError and "private" not in result.content[0].text
+            shot, = json.loads(result.content[0].text)["segments"]
+            assert shot["sound"]["withheld_audio"] == [
+                {"source_seconds": [1, 1.5], "reason": "speech_not_reviewed"},
+                {"source_seconds": [3, 4], "reason": "withheld"}]
             note = root / "note.wav"
             samples = bytes(range(256)) * 125
             with wave.open(str(note), "wb") as writer:
@@ -206,7 +217,7 @@ async def check():
                     assert excerpt.readframes(excerpt.getnframes()) == raw[int(start * 48000) * 4:int(end * 48000) * 4]
             sound_cut = root / "sound-first"
             first_sound = await client.call_tool("first_cut", {"source": str(audio_folder), "output": str(sound_cut),
-                "opening": "cue", "closing": "end", "transcripts": {clip_id: {"words": [
+                "opening": "cue", "closing": "end", "transcripts": {clip_id: {"reviewed_audio_ranges": [[0, 1]], "words": [
                     {"word": "Shown!", "start": .31, "end": .42},
                     {"word": "cue", "start": .5, "end": .55},
                     {"word": "editor-only", "start": .55, "end": .70},
@@ -232,6 +243,9 @@ async def check():
             selection["ambience"] = [{"start": .5, "end": .75, "donor_start": .8}]
             retried = await client.call_tool("export_reviewed_cut", {**review_args, "sound_reviews": {clip_id: selection}})
             assert not retried.isError and (sound_output / "film.mp4").is_file(), retried.content
+            assert any(w["code"] == "audio_outside_review" for w in handoff["edit_warnings"])
+            final_review = json.loads((sound_output / "review.json").read_bytes())
+            assert all(w["code"] != "audio_outside_review" for w in final_review["warnings"])
             unchecked = await client.call_tool("get_reviewed_dialogue", {"base": str(sound_cut)})
             assert unchecked.isError
             dialogue = await client.call_tool("get_reviewed_dialogue", {"base": str(sound_output)})

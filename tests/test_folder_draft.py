@@ -11,6 +11,7 @@ import tempfile
 import unittest
 
 from scripts.folder_draft import check_source
+from scripts.source_evidence import unreviewed_audio
 
 
 CLI = Path(__file__).resolve().parents[1] / "scripts" / "video_script_injection.py"
@@ -21,6 +22,16 @@ def run_cli(*arguments, **kwargs):
 
 
 class SourceIntegrityTests(unittest.TestCase):
+    def test_explicit_audio_review_coverage(self):
+        def gaps(ranges):
+            return unreviewed_audio({"reviewed_audio_ranges": ranges}, 8)
+        self.assertEqual(unreviewed_audio({"words": []}, 8), [])
+        self.assertEqual(gaps([]), [[0, 8]])
+        self.assertEqual(gaps([[5, 7], [2, 3], [1, 2], [1.5, 2.5]]), [[0, 1], [3, 5], [7, 8]])
+        for invalid in (None, {}, [[False, 1]], [[-1, 2]], [[0, 9]], [[3, 3]], [[0, float("nan")]]):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                gaps(invalid)
+
     def test_refuses_paths_outside_root_and_same_size_hash_changes(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
@@ -223,6 +234,23 @@ class FolderDraftCommandTests(unittest.TestCase):
             self.assertEqual(preview["delivery"], {"version": 1, "output_size": [160, 90], "fps": 24})
             self.assertEqual(preview["clips"][second["clip"]]["mute"], [[0, 2]])
             self.assertEqual(set(mono_samples(first_cut / "preview.mp4")), {0})
+            (transcripts / (second["clip"] + ".json")).write_text(json.dumps({
+                "words": [], "reviewed_audio_ranges": [[0.1, 1], [1.75, 2]],
+            }))
+            original["clips"]["clip-1"]["reviewed_audio_ranges"] = [[0, 1.9]]
+            spherical_plan.write_text(json.dumps(original))
+            limited = root / "limited"
+            run_cli("first-cut", footage, "--framing-plan", panorama.name, spherical_plan,
+                    "--transcripts", transcripts, "--output", limited, check=True)
+            samples = mono_samples(limited / "preview.mp4")[96000:]
+            for start, end in ((0.35, 0.65), (1.1, 1.65)):
+                self.assertEqual(set(samples[round(start * 48000):round(end * 48000)]), {0})
+            self.assertGreater(max(samples[43200:45600]), 100)
+            report = json.loads((limited / "review.json").read_text())
+            self.assertIn({"start": 1, "end": 1.75, "reason": "speech_not_reviewed"},
+                          report["audio_withheld_in_preview"][second["clip"]])
+            self.assertIn({"start": 1.9, "end": 2, "reason": "speech_not_reviewed"},
+                          report["audio_withheld_in_preview"][second["clip"]])
             mismatch_size = run_cli("first-cut", footage, "--framing-plan", panorama.name, spherical_plan,
                                     "--fps", "30", "--output", root / "bad-fps")
             self.assertIn("same dimensions and frame rate", mismatch_size.stderr)

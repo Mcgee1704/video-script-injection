@@ -57,6 +57,8 @@ def preview_edit(edit, inventory_rows):
                if item["code"] == "transcript_missing"}
     unmatched = {item["clip"] for item in edit["draft_review"]["warnings"]
                  if item["code"] == "expected_direction_not_found"}
+    outside_review = {(w["clip"], w["start"], w["end"]) for w in edit["draft_review"]["warnings"]
+                      if w["code"] == "audio_outside_review"}
     clips = {}
     for clip_id, clip in edit["clips"].items():
         row = inventory_rows[clip_id]
@@ -64,7 +66,8 @@ def preview_edit(edit, inventory_rows):
             clips[clip_id] = clip
             continue
         duration = row["duration_seconds"]
-        restrictions = [(max(0, start), min(duration, end), "direction_cue")
+        restrictions = [(max(0, start), min(duration, end),
+                         "speech_not_reviewed" if (clip_id, start, end) in outside_review else "direction_cue")
                         for start, end in clip.get("mute", [])]
         for note in clip["direction_notes"]:
             if note["status"] in {"unclosed", "inferred"}:

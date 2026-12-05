@@ -11,10 +11,10 @@ import sys
 
 if __package__:
     from .sphere_reframe import compile_layout, compile_reframe
-    from .source_evidence import NATIVE_360_EXTENSIONS, VIDEO_EXTENSIONS, file_sha256, read_source_transcript
+    from .source_evidence import NATIVE_360_EXTENSIONS, VIDEO_EXTENSIONS, file_sha256, read_source_transcript, unreviewed_audio
 else:
     from sphere_reframe import compile_layout, compile_reframe
-    from source_evidence import NATIVE_360_EXTENSIONS, VIDEO_EXTENSIONS, file_sha256, read_source_transcript
+    from source_evidence import NATIVE_360_EXTENSIONS, VIDEO_EXTENSIONS, file_sha256, read_source_transcript, unreviewed_audio
 
 
 CLIP_ID = re.compile(r"clip-[0-9a-f]{16}\Z")
@@ -88,7 +88,9 @@ def clip_notes(source, clip_id, args, duration, has_audio, find_notes, audio_pau
             raise ValueError(f"Transcript exceeds the video duration: {transcript}")
     resolved = [note for note in notes if note["end"] is not None]
     pauses = audio_pauses(source, duration) if has_audio and resolved else []
-    mutes, warnings = [], []
+    mutes = unreviewed_audio(document, duration)
+    warnings = [{"clip": clip_id, "code": "audio_outside_review", "start": start, "end": end}
+                for start, end in mutes]
     for note in notes:
         if note["status"] == "missing_open":
             warnings.append({"clip": clip_id, "code": "direction_missing_open", "start": note["start"]})
@@ -217,7 +219,12 @@ def draft_folder(args, find_notes, probe_media, audio_pauses, mute_end):
                 if note not in notes:
                     notes.append(note)
             notes.sort(key=lambda note: note["start"])
-            mutes = [list(bounds) for bounds in sorted(set(map(tuple, mutes + framed["mute"])))]
+            inherited_gaps = unreviewed_audio(framed, duration)
+            for start, end in inherited_gaps:
+                warning = {"clip": clip_id, "code": "audio_outside_review", "start": start, "end": end}
+                if warning not in review:
+                    review.append(warning)
+            mutes = [list(bounds) for bounds in sorted(set(map(tuple, mutes + framed["mute"] + inherited_gaps)))]
             for note in notes:
                 if note["status"] in {"unclosed", "missing_open"}:
                     warning = {"clip": clip_id, "code": "direction_" + note["status"], "start": note["start"]}
@@ -239,6 +246,7 @@ def draft_folder(args, find_notes, probe_media, audio_pauses, mute_end):
     if not segments:
         raise ValueError("The inventory has no selected sources available for drafting.")
     warning_text = {
+        "audio_outside_review": "audio outside the declared review intervals is muted",
         "transcript_missing": "no transcript supplied. Recorded direction may still be audible.",
         "direction_unclosed": "an unresolved direction note remains audible in the editable draft",
         "direction_missing_open": "a closing marker has no matching opening; review the preceding audio",

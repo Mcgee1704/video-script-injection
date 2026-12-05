@@ -97,7 +97,7 @@ def camera_context(segment):
     return output
 
 
-def sound_context(segment, clip, bounds):
+def sound_context(segment, clip, bounds, restrictions):
     tone = segment.get("audio", {})
     tone_filters(tone)
     replacements = []
@@ -108,7 +108,23 @@ def sound_context(segment, clip, bounds):
             gain = repair.get("donor_gain_db", 0)
             tone_filters({"gain_db": gain})
             replacements.append({"source_seconds": [first, last], "donor_gain_db": gain})
-    return {"gain_db": tone.get("gain_db", 0), "room_tone": replacements}
+    sound = {"gain_db": tone.get("gain_db", 0), "room_tone": replacements}
+    withheld = []
+    for span in restrictions:
+        start, end = span["start"], span["end"]
+        if not all(type(v) in (float, int) and math.isfinite(v) for v in (start, end)) or start >= end:
+            raise ValueError("Expected finite source bounds for withheld audio.")
+        first, last = max(start, bounds[0]), min(end, bounds[1])
+        if first < last:
+            reason = span.get("reason")
+            if reason not in ("direction_cue", "speech_not_reviewed", "unconfirmed_direction_boundary",
+                              "expected_direction_not_found", "parent_preview_mute",
+                              "new_source_audio_not_reviewed", "ambience_replacement"):
+                reason = "withheld"
+            withheld.append({"source_seconds": [first, last], "reason": reason})
+    if withheld:
+        sound["withheld_audio"] = withheld
+    return sound
 
 
 def timeline_context(base):
@@ -262,7 +278,9 @@ def revision_context(base, include_camera=False, include_sound=False, include_sy
                         shot["sync_with_previous"] = {"previous_source_seconds": outgoing,
                                                       "source_seconds": incoming}
             if include_sound:
-                shot["sound"] = sound_context(segment, plan["clips"][segment["clip"]], shot["source_seconds"])
+                clip_id = segment["clip"]
+                shot["sound"] = sound_context(segment, plan["clips"][clip_id], shot["source_seconds"],
+                                              review.get("audio_withheld_in_preview", {}).get(clip_id, []))
     if include_parent:
         context["parent"] = parent_cut_context(base, review, timeline, shots)
     return context
@@ -923,7 +941,7 @@ def add_revise_cut_command(commands, dispatch, read, save, check_source, transcr
     context.add_argument("--include-parent", action="store_true", help="Locate omitted shots and map retained shots to the preceding version")
     context.add_argument("--include-effects", action="store_true", help="Include the ordered picture effects for each shot")
     context.add_argument("--include-camera", action="store_true", help="Include numeric virtual-camera settings")
-    context.add_argument("--include-sound", action="store_true", help="Include shot and room-tone levels")
+    context.add_argument("--include-sound", action="store_true", help="Include shot and room-tone levels and reasons for withholding source audio")
     context.add_argument("--include-joins", action="store_true", help="Include transition lists and measured film frame ranges")
     context.add_argument("--include-sync", action="store_true", help="Include source times of matched actions")
     context.set_defaults(handler=lambda args: print(json.dumps(

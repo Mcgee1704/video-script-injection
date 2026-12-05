@@ -245,6 +245,8 @@ def first_cut(source: str, output: str, transcripts: str | dict[str, dict] | Non
               eye_distance: float = 1, expect_direction_count: dict[str, int] | None = None,
               framing_plans: dict[str, str] | None = None) -> str:
     """Render a verified preview. Pass transcripts as a server directory or timed-word objects keyed by catalog clip ID.
+    For partially reviewed sources include reviewed_audio_ranges in the transcript, e.g. [[10, 15]]
+    if only source seconds 10 through 15 were heard. Use [] when none were reviewed. Gaps stay muted.
     Pass editorial decisions and per-clip observations as JSON objects or server file paths.
     framing_plans maps source-relative names to existing auto-reframe plan paths on the server.
     eye_distance is the assumed camera-to-eyes distance in metres for panorama framing.
@@ -293,7 +295,7 @@ def get_revision_context(base: str, include_camera: bool = False, include_sound:
                          include_sync: bool = False, include_joins: bool = False, include_parent: bool = False,
                          include_film_hash: bool = False, include_request: bool = False,
                          include_effects: bool = False) -> dict:
-    """Return source and film times. Optionally include camera geometry, ordered picture effects, sound levels, matched camera times, available roll frames, transitions with film frame ranges, the rendered movie checksum, approved previous request text and interpretation, or the preceding workspace with retained and omitted shot indices."""
+    """Return source and film times. Optionally include camera geometry, ordered picture effects, sound levels and withheld source ranges, matched camera times, available roll frames, transitions with film frame ranges, the rendered movie checksum, approved previous request text and interpretation, or the preceding workspace with retained and omitted shot indices."""
     return revision_context(Path(base), include_camera, include_sound, include_sync, include_joins, include_parent,
                             include_film_hash, include_request, include_effects)
 
@@ -650,6 +652,8 @@ def export_reviewed_cut(base: str, output: str, parent_preview_sha256: str, soun
                     "transcripts": os.path.relpath(transcripts, destination),
                     "dialogue_review": review_dialogue_edges(mapping, transcripts, load_json),
                     "audio_withheld_in_preview": withheld_in_segments(repairs, plan["segments"])}
+    # All retained sound now has an explicit review or an approved replacement.
+    final_review["warnings"] = [item for item in review["warnings"] if item["code"] != "audio_outside_review"]
     for key in ("editorial_review", "request_transcript"):
         if key in review:
             final_review[key] = os.path.relpath(workspace / review[key], destination)

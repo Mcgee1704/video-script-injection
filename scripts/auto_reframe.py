@@ -13,12 +13,12 @@ from pathlib import Path
 if __package__:
     from .local_model_review import bounded_read, json_object, local_model, ollama, write_json
     from .review_context import digest
-    from .source_evidence import file_sha256, read_source_transcript, sample_jpeg
+    from .source_evidence import file_sha256, read_source_transcript, sample_jpeg, unreviewed_audio
     from .sphere_reframe import compile_reframe
 else:
     from local_model_review import bounded_read, json_object, local_model, ollama, write_json
     from review_context import digest
-    from source_evidence import file_sha256, read_source_transcript, sample_jpeg
+    from source_evidence import file_sha256, read_source_transcript, sample_jpeg, unreviewed_audio
     from sphere_reframe import compile_reframe
 
 
@@ -916,7 +916,9 @@ def add_auto_reframe_command(commands, probe, read, save, timed_words, notes_for
         reference = Path(os.path.relpath(source, plan_dir)) if source.drive == plan_dir.drive else source
         clip = {"file": reference.as_posix(), "direction_notes": notes, "mute": [
             [n["start"], mute_end(n["end"], pauses, duration, n.get("resumes_at"))]
-            for n in resolved]}
+            for n in resolved] + unreviewed_audio(transcript, duration)}
+        if "reviewed_audio_ranges" in transcript:
+            clip["reviewed_audio_ranges"] = transcript["reviewed_audio_ranges"]
         if args.observations:
             if args.interview_pair:
                 raise ValueError("--interview-pair requires --model.")

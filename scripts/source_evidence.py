@@ -30,6 +30,28 @@ def read_source_transcript(path, source, verified_sha256=None):
     return document
 
 
+def unreviewed_audio(document, duration):
+    """Return source-time gaps in explicitly declared audio review coverage."""
+    if "reviewed_audio_ranges" not in document:
+        return []
+    ranges = document["reviewed_audio_ranges"]
+    if not isinstance(ranges, list):
+        raise ValueError("reviewed_audio_ranges must be a list of source-time intervals.")
+    for bounds in ranges:
+        if (not isinstance(bounds, list) or len(bounds) != 2
+                or any(type(value) not in (int, float) for value in bounds)
+                or not 0 <= bounds[0] < bounds[1] <= duration):
+            raise ValueError("Each reviewed audio interval must be within the source duration.")
+    gaps, cursor = [], 0
+    for start, end in sorted(ranges):
+        if start > cursor:
+            gaps.append([cursor, start])
+        cursor = max(cursor, end)
+    if cursor < duration:
+        gaps.append([cursor, duration])
+    return gaps
+
+
 def probe_media(source, *, format_whitelist=None):
     if not source.is_file():
         raise ValueError(f"Media file does not exist: {source}")
